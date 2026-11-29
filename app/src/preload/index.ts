@@ -3,7 +3,8 @@ import { audioUpload } from './audioUpload'
 import type { WidgetLayout } from '../shared/widgetMorph'
 import { contextBridge, ipcRenderer } from 'electron'
 import { capabilities, platformOf } from '../shared/platform'
-import type { ChatView, ConversationSummary, ConversationView, NoteView, PromptAction, SetupState, UpdateStatus, WidgetView, YogurtApi } from '../shared/types'
+import { phoneCompanionOn, type CompanionStatus } from '../shared/companion'
+import type { AutoExportState, ChatView, ConversationSummary, ConversationView, NoteView, PromptAction, SetupState, UpdateStatus, WidgetView, YogurtApi } from '../shared/types'
 
 const api: YogurtApi = {
   reportRendererError: report => ipcRenderer.send('renderer:error', report),
@@ -11,6 +12,7 @@ const api: YogurtApi = {
   os: platformOf(process.platform, process.env),
   capabilities: capabilities(platformOf(process.platform, process.env)),
   fake: process.env.YOGURT_FAKE === '1',
+  phone: phoneCompanionOn(process.env),
   setup: {
     state: () => ipcRenderer.invoke('setup:state'),
     onState: (cb) => {
@@ -66,11 +68,13 @@ const api: YogurtApi = {
     takeRecordingReminder: () => ipcRenderer.invoke('meetings:take-recording-reminder'),
     get: (id) => ipcRenderer.invoke('meetings:get', id),
     cards: (o) => ipcRenderer.invoke('meetings:cards', o),
-    start: (eventId) => ipcRenderer.invoke('meetings:start', eventId),
+    start: (eventId, folderId) => ipcRenderer.invoke('meetings:start', eventId, folderId),
+    createFolderNote: folderId => ipcRenderer.invoke('meetings:folder-note', folderId),
     prepare: (eventId, day) => ipcRenderer.invoke('meetings:prepare', eventId, day),
     startPrepared: (id) => ipcRenderer.invoke('meetings:start-prepared', id),
     resume: (id) => ipcRenderer.invoke('meetings:resume', id),
     stop: (id) => { ipcRenderer.send('meetings:stop', id) },
+    setMicMuted: (id, muted) => ipcRenderer.invoke('meetings:set-mic-muted', id, muted),
     setPaused: (id, paused) => ipcRenderer.invoke('meetings:set-paused', id, paused),
     retryStopSave: (id) => ipcRenderer.invoke('meetings:retry-stop-save', id),
     rename: (id, title) => ipcRenderer.invoke('meetings:rename', id, title),
@@ -79,7 +83,8 @@ const api: YogurtApi = {
     restore: (id) => ipcRenderer.invoke('meetings:restore', id),
     trashed: () => ipcRenderer.invoke('meetings:trashed'),
     emptyTrash: () => ipcRenderer.invoke('meetings:empty-trash'),
-    renameAttendee: (id, index, name, expected) => ipcRenderer.invoke('meetings:rename-attendee', id, index, name, expected),
+    renameAttendee: (id, index, name, expected, email) => ipcRenderer.invoke('meetings:rename-attendee', id, index, name, expected, email),
+    changeAttendee: (id, action, person, index) => ipcRenderer.invoke('meetings:change-attendee', id, action, person, index),
     setAttendees: (id, people) => ipcRenderer.invoke('meetings:set-attendees', id, people),
     linkEvent: (id, eventId, day) => ipcRenderer.invoke('meetings:link-event', id, eventId, day),
     onChange: (cb) => {
@@ -126,6 +131,7 @@ const api: YogurtApi = {
       return () => { ipcRenderer.removeListener('notes:flush-request', run) }
     },
     keptEdits: (id) => { ipcRenderer.send('notes:kept-edits', id) },
+    dismissPeopleChange: (id, membership) => ipcRenderer.invoke('notes:dismiss-people-change', id, membership),
     writeAgain: (id, note) => ipcRenderer.invoke('notes:write-again', id, note),
     stop: (id) => ipcRenderer.invoke('notes:stop', id),
     onChange: (cb) => {
@@ -229,6 +235,13 @@ const api: YogurtApi = {
     setChanges: (on) => ipcRenderer.invoke('mcp:set-changes', on),
     onClients: (fn) => { const f = (_e: unknown, c: string[]) => fn(c); ipcRenderer.on('mcp:clients', f); return () => { ipcRenderer.off('mcp:clients', f) } },
   },
+  companion: {
+    status: () => ipcRenderer.invoke('companion:status'),
+    startPairing: () => ipcRenderer.invoke('companion:start-pairing'),
+    cancelPairing: () => ipcRenderer.invoke('companion:cancel-pairing'),
+    unpair: () => ipcRenderer.invoke('companion:unpair'),
+    onStatus: (fn) => { const f = (_e: unknown, s: CompanionStatus) => fn(s); ipcRenderer.on('companion:status', f); return () => { ipcRenderer.off('companion:status', f) } },
+  },
   updates: {
     status: () => ipcRenderer.invoke('updates:status'),
     set: (on) => ipcRenderer.invoke('updates:set', on),
@@ -236,6 +249,15 @@ const api: YogurtApi = {
     restart: () => ipcRenderer.invoke('updates:restart'),
     later: () => ipcRenderer.invoke('updates:later'),
     onStatus: (fn) => { const f = (_e: unknown, s: UpdateStatus) => fn(s); ipcRenderer.on('updates:status', f); return () => { ipcRenderer.off('updates:status', f) } },
+  },
+  autoExport: {
+    get: () => ipcRenderer.invoke('auto-export:get'),
+    set: (on) => ipcRenderer.invoke('auto-export:set', on),
+    choose: () => ipcRenderer.invoke('auto-export:choose'),
+    open: () => ipcRenderer.invoke('auto-export:open'),
+    earlier: (save) => ipcRenderer.invoke('auto-export:earlier', save),
+    onState: (fn) => { const f = (_e: unknown, s: AutoExportState) => fn(s); ipcRenderer.on('auto-export:state', f); return () => { ipcRenderer.off('auto-export:state', f) } },
+    onProgress: (fn) => { const f = (_e: unknown, p: { done: number; total: number }) => fn(p); ipcRenderer.on('auto-export:progress', f); return () => { ipcRenderer.off('auto-export:progress', f) } },
   },
   backup: {
     status: () => ipcRenderer.invoke('backup:status'),
@@ -273,6 +295,8 @@ const api: YogurtApi = {
     appearance: (id, appearance) => ipcRenderer.invoke('folders:appearance', id, appearance),
     rename: (id, name) => ipcRenderer.invoke('folders:rename', id, name),
     delete: (id) => ipcRenderer.invoke('folders:delete', id),
+    meetingChoices: id => ipcRenderer.invoke('folders:meeting-choices', id),
+    addMany: (id, ids) => ipcRenderer.invoke('folders:add-many', id, ids),
     add: (id, meetingId) => ipcRenderer.invoke('folders:add', id, meetingId),
     remove: (id, meetingId) => ipcRenderer.invoke('folders:remove', id, meetingId),
     onChange: (cb) => {

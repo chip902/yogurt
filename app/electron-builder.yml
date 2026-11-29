@@ -4,6 +4,7 @@ copyright: Copyright © 2026 Frigade
 # GitHub Releases: every v* tag builds Mac, Windows and Linux (.github/workflows/release.yml).
 # Fixed file names, so releases/latest/download/Yogurt-mac-arm64.dmg (and the Windows and Linux ones) point at the newest.
 # Installed copies update from the same release (latest-mac.yml, latest.yml, latest-linux.yml; src/main/updates.ts).
+# The website links the .dmg and, on Windows and Linux, the -setup copies release.yml adds; latest*.yml keep these names.
 publish:
   provider: github
   owner: FrigadeHQ
@@ -20,7 +21,7 @@ files:
   - package.json
 extraResources:
   # the helpers (scripts/native.mjs): on a Mac native.sh's calendar, call detection and names in calls, recording,
-  # speech to text; on Windows and Linux the Rust recorder, system helper and AI apps relay, and whisper-server
+  # speech to text; on Windows and Linux the Rust recorder, system helper and AI apps relay, and whisper-server and parakeet-server
   - from: resources/bin
     to: bin
   # Silero VAD for whisper-server (native.sh or whisper-build.mjs fetch it, checked against its sha256)
@@ -28,10 +29,13 @@ extraResources:
     to: vad
   # the Mac's menu bar icon (tray.ts reads it from Resources; @2x is picked up next to it)
   - { from: resources, to: ., filter: ["tray.png", "tray@2x.png", "tray-titled.png", "tray-titled@2x.png"] }
-  # licenses of things bundled or downloaded: fonts, whisper.cpp, Silero VAD, libopus, the native recorders' crates,
-  # whisper-server's headers, animate-ui and the CUDA runtime
+  # licenses of things bundled or downloaded: fonts, whisper.cpp, Silero VAD, Parakeet (CC BY 4.0, with its credit), libopus, the native recorders' crates,
+  # whisper-server's headers, animate-ui, the CUDA runtime and the echo canceller (webrtcaec3.js)
   - from: resources/licenses
     to: licenses
+  # the speed check's clip (src/main/asr/speedCheck.ts): Windows and Linux time their speech models on it, and every
+  # system tries Parakeet on it before using it
+  - { from: resources/speed, to: speed }
   # the Mac's About window shows Resources/Credits.html under the version, with its link
   - from: resources/about/Credits.html
     to: Credits.html
@@ -82,6 +86,8 @@ mac:
     NSCalendarsFullAccessUsageDescription: Yogurt reads your calendar to name your notes after the meeting and to know who is in it. Nothing leaves your Mac.
     NSCalendarsUsageDescription: Yogurt reads your calendar to name your notes after the meeting and to know who is in it. Nothing leaves your Mac.
     NSAppleEventsUsageDescription: Yogurt checks the browser tab's name to tell when you're in a call, and pauses your music while it records.
+    # macOS 15 and later ask before an app can be found on the local network (Bonjour), which the iPhone app needs
+    NSLocalNetworkUsageDescription: Yogurt lets your iPhone find this computer on your Wi-Fi so your notes can sync. Nothing goes through the internet.
     # Electron's own defaults ("This app needs access to..."): Yogurt never asks for these, so plain words instead
     NSCameraUsageDescription: Yogurt doesn't use the camera.
     NSBluetoothAlwaysUsageDescription: Yogurt doesn't use Bluetooth.
@@ -99,8 +105,6 @@ win:
   # added to the extra resources above (unlike files, these merge): the word list for lowercase respelling (scripts/native.mjs; a Mac has its own)
   extraResources:
     - { from: resources/dict, to: dict }
-    # the speed check's clip (src/main/asr/speedCheck.ts): a Mac never times its speech model
-    - { from: resources/speed, to: speed }
     # the tray's colour icons (tray.ts; @2x next to them), a Mac uses its template tray.png
     - { from: resources, to: ., filter: ["tray-color*.png", "tray-recording*.png"] }
   artifactName: Yogurt-windows-${arch}.${ext}
@@ -112,8 +116,12 @@ win:
       arch: [x64]
   icon: build/icon.png
 nsis:
-  oneClick: true
-  # carries on when an update's old uninstaller fails (#126)
+  # an installer with pages (not one click): where Yogurt goes, then where its AI models go (build/installer.nsh), for a
+  # small C: drive. Still per user, no admin prompt; updates install silently as before. The include also carries on
+  # when an update's old uninstaller fails (#126)
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  allowElevation: false
   include: build/installer.nsh
   perMachine: false
   # never true: uninstalling would delete every meeting, transcript and recording with the models
@@ -130,8 +138,6 @@ linux:
   # added to the extra resources above (unlike files, these merge): the word list for lowercase respelling (scripts/native.mjs; a Mac has its own)
   extraResources:
     - { from: resources/dict, to: dict }
-    # the speed check's clip (src/main/asr/speedCheck.ts): a Mac never times its speech model
-    - { from: resources/speed, to: speed }
     # the tray's colour icons (tray.ts; @2x next to them), a Mac uses its template tray.png
     - { from: resources, to: ., filter: ["tray-color*.png", "tray-recording*.png"] }
   artifactName: Yogurt-linux-${arch}.${ext}

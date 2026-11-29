@@ -1,5 +1,6 @@
 import { eventIds, type CalEvent } from './calendar'
-import type { Meeting, Store } from './store'
+import { searchPersonKey } from '../shared/searchPeople'
+import type { Meeting, Person, Store } from './store'
 import type { MeetingView } from '../shared/types'
 import { t } from '../shared/i18n'
 import { sourceOf } from './titles'
@@ -54,7 +55,7 @@ export const withStopState = <T extends Meeting>(m: T): T => {
   return pending ? { ...m, state: 'stopped', endedAt: pending.endedAt, ...(pending.durationMs == null ? {} : { durationMs: pending.durationMs }) } : m
 }
 
-export function startMeeting(p: { title: string; event: CalEvent | null; app: string | null }): Meeting {
+export function startMeeting(p: { title: string; event: CalEvent | null; app: string | null; folderId?: string }): Meeting {
   if (!store) throw new Error('Meetings are not ready yet')
   if (active) return active
   const existing = p.event && eventIds(p.event).map((id) => store!.meetingForEvent(id)).find(Boolean)
@@ -67,7 +68,7 @@ export function startMeeting(p: { title: string; event: CalEvent | null; app: st
     title, titleSource: sourceOf(title, p.event?.id ?? null), startedAt: Date.now(), endedAt: null, eventId: p.event?.id ?? null,
     ...(p.event ? { eventStartedAt: p.event.start, eventEndedAt: p.event.end, eventTitle: p.event.title, ownEmail: p.event.ownEmail ?? null,
       ...(p.event.calendar ? { eventCalendarName: p.event.calendar.name, eventCalendarSource: p.event.calendar.source } : {}) } : {}),
-    app: p.app, attendees: p.event?.attendees ?? [], state: 'recording',
+    app: p.app, attendees: p.event?.attendees ?? [], state: 'recording', folderId: p.folderId,
   })
   active = m
   clock = { startedAt: Date.now(), before: 0, pausedAt: null, pausedMs: 0, measured: false }
@@ -80,6 +81,15 @@ export function bindMeetingApp(id: string, app: string): Meeting | undefined {
   if (!active || active.id !== id || active.app) return undefined
   const m = update(id, { app })
   if (m) run(binds, m)
+  return m
+}
+
+/** A hand-written note can start recording later in the same meeting. */
+export function createFolderNote(folderId: string): Meeting {
+  if (!store) throw new Error('Meetings are not ready yet')
+  const m = store.createMeeting({ title: t('Meeting'), startedAt: Date.now(), endedAt: null, eventId: null,
+    app: null, attendees: [], state: 'prepared', folderId })
+  run(changes, m)
   return m
 }
 
@@ -135,7 +145,10 @@ export function pauseMeetingClock(id: string, paused: boolean) {
   else if (!paused && clock.pausedAt !== null) { clock.pausedMs += Math.max(0, now - clock.pausedAt); clock.pausedAt = null }
 }
 
-export function stopMeeting(id: string): MeetingView | undefined {
+/** What ended a recording, for main.log: a Stop button (the note, the widget, the menu bar, the stop card), the call
+ *  ending, the recorder giving up, quitting, or an AI app */
+export type StopBy = 'note' | 'widget' | 'menu' | 'card' | 'call-ended' | 'recorder' | 'quit' | 'ai-app'
+export function stopMeeting(id: string, by?: StopBy): MeetingView | undefined {
   if (!store) return undefined
   const pending = pendingStops.get(id)
   if (pending) return { ...pending, stopSavePending: true }
@@ -145,6 +158,8 @@ export function stopMeeting(id: string): MeetingView | undefined {
   const endedAt = Date.now()
   const durationMs = active?.id === id && clock?.measured ? Math.max(0, clock.before + (clock.pausedAt ?? endedAt) - clock.startedAt - clock.pausedMs) : undefined
   const m: Meeting = { ...cur, state: 'stopped', endedAt, ...(durationMs == null ? {} : { durationMs }) }
+  // #127: a recording that ended a second in left no trace of what ended it
+  console.info(`CALL stop meeting=${id} app=${cur.app ?? 'none'} by=${by ?? 'unknown'} after_ms=${Math.max(0, endedAt - cur.startedAt)}`)
   pendingStops.set(id, m)
   if (active?.id === id) { active = null; clock = null }
   run(stops, m)
@@ -178,11 +193,7 @@ export function renameMeeting(id: string, raw: string): Meeting | undefined {
   if (!store) return undefined
   const title = raw.replace(/\s+/g, ' ').trim().slice(0, TITLE_MAX)
   if (!title || !store.meeting(id)) return undefined
-  store.updateMeeting(id, { title, titleSource: 'user' })
-  const m = store.meeting(id)!
-  if (active?.id === id) active = m
-  run(changes, m)
-  return m
+  return update(id, { title, titleSource: 'user' })
 }
 
 /** At most this many people on one meeting; a pasted list is cut */
@@ -197,6 +208,30 @@ export function setAttendees(id: string, people: unknown): Meeting | undefined {
     return name ? [{ name, email: tidy(p?.email, TITLE_MAX) || null }] : []
   })
   return update(id, { attendees, keepAttendees: true })
+}
+
+/** Change one attendee against the current membership, including Undo after the popover closes. */
+export function changeAttendee(id: string, action: unknown, value: unknown, index?: unknown): boolean {
+  const meeting = store?.meeting(id)
+  if (!meeting || (action !== 'add' && action !== 'remove') || !value || typeof value !== 'object') return false
+  if (index !== undefined && (typeof index !== 'number' || !Number.isSafeInteger(index) || index < 0)) return false
+  if (!('name' in value) || typeof value.name !== 'string' || !value.name.trim() ||
+      !('email' in value) || !(value.email === null || typeof value.email === 'string')) return false
+  const person: Person = index === undefined
+    ? { name: tidy(value.name, TITLE_MAX), email: tidy(value.email, TITLE_MAX) || null }
+    : { name: value.name, email: value.email }
+  const people = meeting.attendees
+  const key = searchPersonKey(person)
+  if (action === 'remove') {
+    if (typeof index !== 'number' || !people[index] || searchPersonKey(people[index]) !== key || people[index].name !== person.name) return false
+    people.splice(index, 1)
+  } else {
+    if (people.some(p => searchPersonKey(p) === key)) return true
+    if (people.length >= PEOPLE_MAX) return false
+    people.splice(typeof index === 'number' ? index : people.length, 0, person)
+  }
+  update(id, { attendees: people, keepAttendees: true })
+  return true
 }
 
 /** The note belongs to this calendar event: its title and people */
@@ -233,6 +268,10 @@ export function unlinkEvent(id: string): Meeting | undefined {
 
 function update(id: string, patch: Partial<Omit<Meeting, 'id'>>): Meeting {
   store!.updateMeeting(id, patch)
+  return publishMeetingChange(id)
+}
+
+export function publishMeetingChange(id: string): Meeting {
   const m = store!.meeting(id)!
   if (active?.id === id) active = m
   run(changes, m)

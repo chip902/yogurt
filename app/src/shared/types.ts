@@ -1,3 +1,4 @@
+import type { CompanionStatus } from './companion'
 import type { MeterPacket } from './speechWave'
 import type { AudioUploadFile, AudioUploadStatus } from './audioUpload'
 import type { RendererError } from './rendererError'
@@ -24,6 +25,7 @@ export type Theme = 'light' | 'dark' | 'system'
 export type AppVisibility = 'both' | 'menu-bar' | 'dock'
 /** The capture has stopped, but its final database state may still need an explicit retry. */
 export type MeetingView = Meeting & { stopSavePending?: true; paused?: true }
+export type FolderMeetingChoice = Pick<Meeting, 'id' | 'title' | 'startedAt'> & { inFolder: boolean }
 export type MeetingCard = StoredMeetingCard & { paused?: true }
 
 /** What the window sees of the app: window.yogurt (the preload bridge, contextIsolation on) */
@@ -36,6 +38,8 @@ export type YogurtApi = {
   capabilities: Capabilities
   /** test mode: stand-ins for models, audio and calendars */
   fake: boolean
+  /** the iPhone companion is turned on (shared/companion.ts PHONE_COMPANION, or YOGURT_PHONE=1); Settings → Phone shows only then */
+  phone: boolean
   setup: {
     state(): Promise<SetupState>
     /** called with each change; returns the way to stop listening */
@@ -77,8 +81,10 @@ export type YogurtApi = {
     get(id: string): Promise<MeetingView | undefined>
     /** past and current meetings for home, newest first, a page at a time (before: the last card already shown) */
     cards(o: { before?: { at: number; id: string }; limit: number; /** only the meetings in this folder */ folder?: string }): Promise<MeetingCard[]>
+    /** creates a written note without starting the microphone */
+    createFolderNote(folderId: string): Promise<string>
     /** starts notes or opens the event's existing note with a guarded resume request */
-    start(eventId: string | null): Promise<StartResult>
+    start(eventId: string | null, folderId?: string): Promise<StartResult>
     /** opens the note for this occurrence, creating a prepared note if needed; never records */
     prepare(eventId: string, day: number): Promise<StartResult>
     /** records into an existing prepared note, keeping its title, people and typed notes */
@@ -89,6 +95,7 @@ export type YogurtApi = {
     stop(id: string): void
     /** pauses or resumes this active recording without finishing the note */
     setPaused(id: string, paused: boolean): Promise<boolean>
+    setMicMuted(id: string, muted: boolean): Promise<boolean>
     /** retries saving the original stop time without stopping or finalizing the capture again */
     retryStopSave(id: string): Promise<boolean>
     /** the person's own title (tidied; blank keeps the old one) */
@@ -104,7 +111,8 @@ export type YogurtApi = {
     /** every meeting in the Trash deleted for good; failed: ones that couldn't go now */
     emptyTrash(): Promise<{ deleted: number; failed: number }>
     /** who was there, set by hand; unedited notes are written again with them */
-    renameAttendee(id: string, index: number, name: string, expected: Person): Promise<boolean>
+    renameAttendee(id: string, index: number, name: string, expected: Person, email?: string | null): Promise<boolean>
+    changeAttendee(id: string, action: 'add' | 'remove', person: Person, index?: number): Promise<boolean>
     setAttendees(id: string, people: Person[]): Promise<void>
     /** link: copies this calendar event's title and people; null: unlinks without changing either or rewriting notes */
     linkEvent(id: string, eventId: string | null, day?: number): Promise<void>
@@ -142,6 +150,7 @@ export type YogurtApi = {
     onFlushRequest(cb: (closing: boolean) => Promise<boolean>): () => void
     /** the open note kept its unsaved edits over notes written again for new people */
     keptEdits(meetingId: string): void
+    dismissPeopleChange(meetingId: string, membership: string): Promise<void>
     /** writes the enhanced notes again */
     writeAgain(meetingId: string, note?: string): Promise<void>
     stop(meetingId: string): Promise<void>
@@ -164,6 +173,15 @@ export type YogurtApi = {
     setChanges(on: boolean): Promise<McpStatus>
     onClients(fn: (clients: string[]) => void): () => void
   }
+  /** Settings → Phone: pairing the iPhone app with this computer over the local network; null when it isn't running */
+  companion: {
+    status(): Promise<CompanionStatus | null>
+    /** ok: false when it couldn't (the status says why when it knows: keychain, listen) */
+    startPairing(): Promise<{ ok: boolean; status: CompanionStatus | null }>
+    cancelPairing(): Promise<CompanionStatus | null>
+    unpair(): Promise<CompanionStatus | null>
+    onStatus(fn: (s: CompanionStatus) => void): () => void
+  }
   updates: {
     status(): Promise<UpdateStatus>
     set(on: boolean): Promise<UpdateStatus>
@@ -174,6 +192,18 @@ export type YogurtApi = {
     /** hides this version in the title bar until the app restarts; installation is unchanged */
     later(): Promise<void>
     onStatus(fn: (s: UpdateStatus) => void): () => void
+  }
+  /** Settings → Backup: a copy of each meeting in a folder */
+  autoExport: {
+    get(): Promise<AutoExportState>
+    /** on without a folder asks for one; cancelled stays off */
+    set(on: boolean): Promise<AutoExportState>
+    choose(): Promise<AutoExportState>
+    open(): Promise<void>
+    /** answers "Also save your earlier meetings?": true saves them now */
+    earlier(save: boolean): Promise<{ saved: number; failed: boolean }>
+    onState(fn: (s: AutoExportState) => void): () => void
+    onProgress(fn: (p: { done: number; total: number }) => void): () => void
   }
   backup: {
     /** import waits while a meeting records */
@@ -253,7 +283,7 @@ export type YogurtApi = {
     /** Windows and Linux: the calendar links connected (never their addresses) */
     links(): Promise<CalendarLinkInfo[]>
     /** connect a private calendar address; why not when it can't be */
-    addLink(url: string): Promise<{ ok: true; id: string; name: string } | { ok: false; error: 'bad-url' | 'unreachable' | 'not-calendar' | 'public-address' }>
+    addLink(url: string): Promise<{ ok: true; id: string; name: string } | { ok: false; error: 'bad-url' | 'unreachable' | 'not-calendar' | 'public-address' | 'too-big' }>
     removeLink(id: string): Promise<boolean>
   }
   /** what Yogurt may use: read it, ask for it (the Mac's own prompt), or open its pane of System Settings */
@@ -317,6 +347,8 @@ export type YogurtApi = {
     appearance(id: string, appearance: FolderAppearance): Promise<boolean>
     rename(id: string, name: string): Promise<void>
     delete(id: string): Promise<void>
+    meetingChoices(id: string): Promise<FolderMeetingChoice[]>
+    addMany(id: string, meetingIds: string[]): Promise<boolean>
     add(id: string, meetingId: string): Promise<void>
     remove(id: string, meetingId: string): Promise<void>
     onChange(cb: () => void): () => void
@@ -378,12 +410,17 @@ export type AgendaEvent = CalEvent & { note?: { id: string; state: Meeting['stat
 /** Start notes: the meeting's id, or why it didn't start (gone: the event left the calendar) */
 export type StartResult = { id: string; alreadyRecording?: true; resumeRequested?: true } | { error: 'gone' | 'failed' }
 /** one meeting found: parts is a piece of its notes or transcript, hit on the words matched */
-export type SearchResult = { meetingId: string; title: string; startedAt: number; parts: SnippetPart[]; confident?: boolean }
+export type SearchResult = {
+  meetingId: string; title: string; startedAt: number; attendees: Person[]; folder?: Pick<Folder, 'id' | 'name' | 'color'>
+  preview: string; parts: SnippetPart[]; confident?: boolean
+}
 
 /**
  * Where a meeting's enhanced notes are: idle (none yet, the meeting may still be on), waiting (for the transcript or
  * the model), writing (draft streaming in), done (enhanced saved), failed, or empty (nothing was said or typed)
  */
+/** failed: the folder couldn't be written last time (tried again on the next change) */
+export type AutoExportState = { on: boolean; folder: string | null; failed: boolean; offerEarlier: boolean }
 export type NoteStatus = 'idle' | 'waiting' | 'writing' | 'done' | 'failed' | 'empty' | 'stopped'
 export type NoteSide = 'mine' | 'enhanced'
 export type NoteSaveResult = { revision: number; status: 'saved' | 'failed'; retained?: boolean; reason?: 'too-long' }
@@ -393,10 +430,12 @@ export type NoteView = {
   part?: { part: number; of: number }
   /** Windows and Linux: waiting while the notes model loads (it can take a while there) */
   step?: 'loading'
-  /** the people at the meeting changed after these edited notes were written, so they may be out of date */
+  /** Show the notice for a changed attendee list until this membership is dismissed. */
   peopleChanged: boolean
   /** the notes were just written again (for new people): what they replaced, so an open editor with no edits since takes them */
   rewrittenFrom?: string
+  /** My notes were just changed from the iPhone: what they replaced, so an open editor with no edits since takes them */
+  mineFrom?: string
   /** latest acknowledged edit revision on each side; failed text is retained in main and overlaid above */
   saves?: Partial<Record<NoteSide, NoteSaveResult>>
 }
@@ -420,7 +459,12 @@ export type MicDevice = { id: string; name: string; isDefault: boolean }
 export type MicsView = { devices: MicDevice[]; choice: string | null; using: string | null; defaultName: string | null }
 
 /** What the recording widget shows: recording (time, hints) or the card after stopping */
+export type MicState = 'on' | 'muting' | 'off' | 'unmuting' | 'still-off' | 'unconfirmed' | 'restoring-off'
+export const micIsOff = (state?: MicState) => state === 'off' || state === 'still-off' || state === 'unmuting' || state === 'restoring-off'
+export const micPendingAction = (state?: MicState) => state === 'restoring-off' ? 'muting' : state === 'muting' || state === 'unmuting' ? state : undefined
+
 export type WidgetView = {
+  micState?: MicState
   kind: 'recording' | 'captured'
   paused?: true
   meetingId: string

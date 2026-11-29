@@ -1,6 +1,7 @@
 import {useState,useEffect,useRef,type ReactNode,type ReactElement} from 'react'
 import {afterEach,expect,it,vi} from 'vitest'
 import {CalendarLinkForm} from '../src/renderer/src/components/CalendarLinkForm'
+import {Checkbox} from '../src/renderer/src/components/Checkbox'
 import {CalendarSettings} from '../src/renderer/src/components/CalendarSettings'
 import {capabilities} from '../src/shared/platform'
 import {calendarAddress} from '../src/shared/calendarLink'
@@ -68,6 +69,16 @@ it('holds dismissal during connection and keeps a failed address for correction'
  expect(h.get('calendar-link-error').props.children).toContain("isn't a calendar")
  expect(h.get('calendar-link-input').props.value).toBe('https://calendar.example/private');expect(busy).toHaveBeenLastCalledWith(false);expect(connected).not.toHaveBeenCalled()
 })
+it('says plainly when a calendar is too big to read, not that it could not be reached (#146)',async()=>{
+ let finish:(v:unknown)=>void=()=>{}
+ vi.stubGlobal('window',{yogurt:{calendar:{addLink:vi.fn(()=>new Promise(r=>{finish=r}))}}})
+ const h=harness(()=>CalendarLinkForm({only:'other',onConnected:vi.fn()}))
+ h.get('calendar-link-input').props.onChange({target:{value:'https://example.com/cal.ics'}});h.run()
+ h.get('calendar-link-form').props.onSubmit({preventDefault(){}});h.run()
+ finish({ok:false,error:'too-big'});await Promise.resolve();await Promise.resolve();h.run()
+ expect(h.get('calendar-link-error').props.children).toBe('This calendar is too big for Yogurt to read.')
+ expect(h.get('calendar-link-error').props.children).not.toContain("couldn't reach")
+})
 it('uses the same keyboard dismissal in setup while keeping its existing extra action',()=>{
  const cancel=vi.fn(),h=harness(()=>CalendarLinkForm({variant:'onboarding',extra:'Not now',onConnected:vi.fn(),onCancel:cancel}))
  expect(h.get('calendar-link-cancel')).toBeUndefined()
@@ -124,7 +135,7 @@ it.each([false,true])('keeps per-calendar controls without a bulk disconnect (li
  expect(h.get('calendar-disconnect')).toBeUndefined();expect(h.get('calendar-disconnect-all')).toBeUndefined()
  expect(h.all().some(e=>e.props.children==='Add a calendar by link')).toBe(true)
  expect(h.all().some(e=>e.props.children==="Calendars from the Mac's Calendar app appear above automatically.")).toBe(!link)
- h.type('input').props.onChange({target:{checked:false}});await Promise.resolve();h.run()
+ h.type(Checkbox).props.onChange({target:{checked:false}});await Promise.resolve();h.run()
  expect(setEnabled).toHaveBeenCalledWith('link:sample',false);expect(removeLink).not.toHaveBeenCalled()
  h.get('calendar-link-remove').props.onClick({preventDefault(){}});await Promise.resolve();h.run()
  expect(removeLink).toHaveBeenCalledWith('link:sample');expect(setEnabled).toHaveBeenCalledTimes(1)
