@@ -53,15 +53,17 @@ for (const theme of ['light', 'dark'] as const) {
         await page.screenshot({ clip, animations: 'disabled', path: testInfo.outputPath(`palette-${state}-${theme}.png`) })
       }
       await expect(input).toHaveAttribute('placeholder', 'Ask, search, or open a meeting…')
-      await expect(options).toHaveCount(3)
-      await expect(results.locator('.command-section')).toHaveText(['Recent meetings'])
+      await expect(options).toHaveCount(4)
+      await expect(results.getByTestId('command-settings')).toBeVisible()
+      await expect(results.locator('.command-section')).toHaveText(['Recent meetings', 'Go to'])
       await capture('empty')
       await input.fill('Launch planning')
       const meeting = results.getByTestId('search-result')
       await expect(meeting).toHaveCount(1)
       await expect(meeting).toContainText('Bo Park')
       await expect(meeting.locator('[data-folder-color=teal]')).toBeVisible()
-      await expect(meeting).toHaveAccessibleDescription(/The site goes live on Tuesday/)
+      await expect(meeting).toHaveAccessibleDescription('')
+      await expect(palette.getByTestId('search-preview')).toHaveCount(0)
       await capture('meeting')
       await input.fill('What did we decide about the launch?')
       await expect(options.first()).toHaveAttribute('id', 'search-ask')
@@ -106,15 +108,11 @@ test('@everywhere search returns focus with the same ring the opener had', async
     }
     await opener.click()
     await page.keyboard.press('ControlOrMeta+k')
-    await page.getByTestId('search-input').fill('settings')
-    await expect(page.getByTestId('command-settings')).toHaveAttribute('aria-selected', 'true')
+    await page.getByTestId('search-input').fill('trash')
+    await expect(page.getByTestId('command-trash')).toHaveAttribute('aria-selected', 'true')
     await page.keyboard.press('Enter')
-    await expect(page.getByTestId('settings')).toBeVisible()
+    await expect(page.getByTestId('trash-page')).toBeVisible()
     await expect(search).toHaveCount(0)
-    if (await page.evaluate(() => window.yogurt.capabilities.calendarLink)) {
-      await expect(page.getByTestId('calendar-link-add')).toHaveAttribute('aria-expanded', 'true')
-      await expect(page.getByTestId('calendar-link-input')).not.toBeFocused()
-    }
     await expect(opener).toBeFocused()
     await expect(opener).toHaveCSS('outline-style', 'none')
 
@@ -125,6 +123,14 @@ test('@everywhere search returns focus with the same ring the opener had', async
     await page.keyboard.press('Escape')
     await expect(search).toHaveCount(0)
     await expect.poll(() => page.evaluate(() => document.activeElement === document.body)).toBe(true)
+
+    if (await page.evaluate(() => window.yogurt.capabilities.calendarLink)) {
+      await openFromCorner(page, 'settings-open', 'connections')
+      await expect(page.getByTestId('calendar-link-add')).toHaveAttribute('aria-expanded', 'true')
+      const input = page.getByTestId('calendar-link-input')
+      await expect(input).toBeVisible()
+      await expect(input).not.toBeFocused()
+    }
   } finally { await app.close() }
 })
 
@@ -336,30 +342,33 @@ test('command ranking controls visible order, selection and Enter alongside matc
     const results = page.getByRole('listbox', { name: 'Results' })
     const options = results.getByRole('option')
     for (const [query, expected] of [
-      ['', `search-${id}`], ['dark', `command-folder-${folder!.id}`], ['light', 'command-theme-light'],
+      ['', `search-${id}`], ['dark', 'command-theme-dark'], ['light', 'command-theme-light'],
       ['set', 'command-settings'], ['trash', 'command-trash'], ['budget review', `search-${id}`],
-      ['theme', `search-${id}`], ['mode', `search-${id}`],
+      ['theme', 'command-theme-light'], ['mode', 'command-theme-light'],
     ]) {
       await input.fill(query)
       await expect(results).toHaveAttribute('aria-busy', 'false')
-      await expect(options.first()).toHaveAttribute('id', `search-${id}`)
+      await expect(options.first()).toHaveAttribute('id', expected)
+      if (query) await expect(options.last()).toHaveAttribute('id', 'command-all-meetings')
       await expect(results.locator('[aria-selected="true"]')).toHaveAttribute('id', expected)
       await expect(input).toHaveAttribute('aria-activedescendant', expected)
       await expect(results.locator('[aria-selected="true"] kbd')).toBeVisible()
       await expect(page.getByTestId('search-result')).toHaveCount(1)
     }
-    // Clearing resets settling; equal command scores keep their original order, including folders.
+    // Commands, folders and meetings retain a single keyboard order across the fixed and scrolling sections.
     await input.fill('')
     await expect(results).toHaveAttribute('aria-busy', 'false')
     await input.fill('dark')
-    await expect(options).toHaveCount(3)
-    await expect(input).toHaveAttribute('aria-activedescendant', `command-folder-${folder!.id}`)
-    await expect(options.nth(1)).toHaveAttribute('id', `command-folder-${folder!.id}`)
-    await expect(options.nth(2)).toHaveAttribute('id', 'command-theme-dark')
-    await expect(options.first()).toHaveAttribute('id', `search-${id}`)
-    await page.keyboard.press('ArrowDown')
+    await expect(options).toHaveCount(4)
     await expect(input).toHaveAttribute('aria-activedescendant', 'command-theme-dark')
-    await page.keyboard.press('ArrowUp')
+    await expect(options.nth(1)).toHaveAttribute('id', `command-folder-${folder!.id}`)
+    await expect(options.nth(2)).toHaveAttribute('id', `search-${id}`)
+    await expect(options.last()).toHaveAttribute('id', 'command-all-meetings')
+    await page.keyboard.press('ArrowDown')
+    await expect(input).toHaveAttribute('aria-activedescendant', `command-folder-${folder!.id}`)
+    await page.keyboard.press('ArrowDown')
+    await page.keyboard.press('ArrowDown')
+    await expect(input).toHaveAttribute('aria-activedescendant', 'command-all-meetings')
     await page.keyboard.press('ArrowUp')
     await expect(input).toHaveAttribute('aria-activedescendant', `search-${id}`)
     await page.keyboard.press('Enter')
@@ -391,7 +400,8 @@ test('Enter during a pending search follows command ranking', async () => {
     await page.getByTestId('search-input').fill('mode')
     await page.keyboard.press('Enter')
     await expect(page.getByTestId('search')).toHaveCount(0)
-    expect(await page.evaluate(() => window.yogurt.nav.current())).toBe(`/note/${id}`)
+    expect((await page.evaluate(() => window.yogurt.settings.get())).theme).toBe('light')
+    await expect(page.getByTestId('home')).toBeVisible()
   } finally { await app.close() }
 })
 
@@ -457,7 +467,9 @@ test('selection updates the shortcut and footer, and the secondary shortcut send
     await expect(page.getByTestId('search-secondary-hint')).toContainText('Ask')
     await page.keyboard.press('ArrowDown')
     await expect(settings.locator('kbd')).toHaveCount(0)
-    await expect(page.getByTestId('search-primary-hint')).toHaveText('↵Select')
+    await expect(page.locator('[data-testid^="command-settings-"]')).toHaveCount(0)
+    await expect(page.getByTestId('command-all-meetings')).toHaveAttribute('aria-selected', 'true')
+    await expect(page.getByTestId('search-primary-hint')).toHaveText('↵Search')
     await expect(page.locator('[role=option] kbd')).toHaveCount(1)
     await page.keyboard.press('Meta+Enter')
     await expect(page.getByTestId('search')).toHaveCount(0)
@@ -608,14 +620,16 @@ test('typing keeps the input anchored and replaces meeting and command results t
     // While the delayed search is pending, retain one coherent result set instead of clearing its rows.
     await page.waitForTimeout(250)
     await expect(palette.getByTestId('search-result')).toHaveCount(3)
-    await expect(palette.getByTestId('command-settings')).toHaveCount(0)
+    await expect(palette.getByTestId('command-settings')).toHaveAttribute('aria-selected', 'false')
+    await expect(palette.getByTestId('command-all-meetings')).toHaveCount(0)
     await expect(palette.getByTestId('search-result')).toHaveCount(0)
-    await expect(palette.getByTestId('command-settings')).toBeVisible()
+    await expect(palette.getByTestId('command-settings')).toHaveAttribute('aria-selected', 'true')
     await expect(palette.getByTestId('command-meetings')).toHaveCount(0)
     await input.fill('zzqx')
     await expect(palette.getByTestId('search-none')).toHaveText('No matches')
-    await expect(palette.getByRole('option')).toHaveCount(0)
-    await expect(palette.getByTestId('search-primary-hint')).toContainText('Ask')
+    await expect(palette.getByRole('option')).toHaveCount(1)
+    await expect(palette.getByTestId('command-all-meetings')).toHaveAttribute('aria-selected', 'true')
+    await expect(palette.getByTestId('search-primary-hint')).toContainText('Search')
     const frames = await page.evaluate(() => (window as unknown as { paletteFrames: number[] }).paletteFrames)
     expect(Math.max(...frames) - Math.min(...frames)).toBeLessThan(1)
     // Enter during a pending query uses the new command, not the retained results.
@@ -635,7 +649,7 @@ test('typing keeps the settled rows, hints and panel height between keystrokes',
     await page.keyboard.press('Meta+k')
     const panel = page.getByTestId('search'), input = panel.getByRole('combobox'), list = panel.getByRole('listbox')
     for (const [prefix, suffix, marker, label, hint] of [
-      ['uncr', 'ates', 'search-none', 'No matches', '↵Ask'],
+      ['uncr', 'ates', 'search-none', 'No matches', '↵Search'],
       ['bud', 'get', 'search-result', 'Budget review', '↵Open note'],
     ]) {
       await input.fill(prefix)
@@ -713,9 +727,9 @@ test('back and forward restore Settings and a paged meeting list to the same scr
     await page.keyboard.press('Meta+,')
     const settings = page.locator('.settings-scroll')
     await expect(page.getByTestId('settings')).toBeVisible()
-    await page.getByTestId('settings-shortcuts').scrollIntoViewIfNeeded()
+    await page.getByRole('link', { name: 'View on GitHub' }).scrollIntoViewIfNeeded()
     const settingsTop = await settings.evaluate(el => el.scrollTop)
-    expect(settingsTop).toBeGreaterThan(500)
+    expect(settingsTop).toBeGreaterThan(0)
     await page.keyboard.press('Meta+[')
     await expect.poll(() => library.evaluate(el => el.scrollTop)).toBeCloseTo(homeTop, 0)
     await page.keyboard.press('Meta+]')

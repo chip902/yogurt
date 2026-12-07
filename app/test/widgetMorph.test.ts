@@ -1,6 +1,17 @@
 import { describe, expect, it } from 'vitest'
-import { WidgetIntent, widgetContains, widgetDragLayout, widgetExpanded, widgetLayout, widgetRestLayout, widgetSettings, widgetSizedPill } from '../src/shared/widgetMorph'
+import { notchLayout, WidgetIntent, WidgetRow, widgetContains, widgetDragLayout, widgetExpanded, widgetLayout, widgetRestLayout, widgetSettings, widgetSizedPill } from '../src/shared/widgetMorph'
 import { WidgetModel } from '../src/main/widgetModel'
+
+it('keeps a wider scaled notch inside the native click target limit', () => {
+  const display = { id: 1, bounds: { x: 0, y: 0, width: 3456, height: 2234 } }
+  const camera = { displayId: 1, left: 1543, right: 1913, height: 64 }
+  const layout = notchLayout(display, camera)!
+  expect(layout.open.width).toBe(600)
+  expect(layout.bounds.x + layout.notch!.x).toBe(camera.left)
+  expect(layout.open.height).toBe(328)
+  expect(layout.bounds.height).toBe(layout.open.height)
+  expect(layout.pill.height).toBe(70)
+})
 
 describe('recorder hover intent', () => {
   it('opens after 220ms of rest and closes 480ms after leaving', () => {
@@ -54,14 +65,43 @@ describe('recorder hover intent', () => {
   })
 })
 
+describe('recorder row width', () => {
+  it('asks for a new fit only when the row really changed width', () => {
+    const row = new WidgetRow()
+    row.fitted(49.3)
+    // The watcher's first report, and any repeat of it, is the width the pill already fits.
+    expect(row.moved(49.3)).toBe(false)
+    expect(row.moved(49.3004)).toBe(false)
+    // A wider font or badge while the clock keeps four characters.
+    expect(row.moved(52.1)).toBe(true)
+    row.fitted(52.1)
+    expect(row.moved(52.1)).toBe(false)
+    expect(row.moved(49.3)).toBe(true)
+  })
+  it('never asks for a fit before the first one, or for a row with no width', () => {
+    const row = new WidgetRow()
+    expect(row.moved(49.3)).toBe(false)
+    row.fitted(49.3)
+    expect(row.moved(0)).toBe(false)
+    expect(row.moved(Number.NaN)).toBe(false)
+  })
+  it('settles after one fit per width, however often the watcher reports', () => {
+    const row = new WidgetRow()
+    row.fitted(49.3)
+    let fits = 0
+    for (const width of [52.1, 52.1, 52.1, 52.1]) if (row.moved(width)) { fits++; row.fitted(width) }
+    expect(fits).toBe(1)
+  })
+})
+
 describe('recorder geometry', () => {
   const area = { x: -1200, y: -100, width: 1200, height: 900 }
-  it.each([-1200, -200])('keeps the card and its shared edge fixed through mute, timer growth and unmute at x=%s', x => {
-    const initial = widgetLayout({ x, y: 0, width: 75, height: 42 }, area)
+  it.each([-1200, -200])('keeps the card and its shared edge fixed through mute, row growth and unmute at x=%s', x => {
+    const initial = widgetLayout({ x, y: 0, width: 79, height: 42 }, area)
     const left = x === area.x
     const edge = left ? initial.pill.x : initial.pill.x + initial.pill.width
     let frame = initial
-    for (const width of [124, 75, 82, 131, 82, 75]) {
+    for (const width of [128, 79, 109, 158, 109, 79]) {
       const pill = widgetSizedPill(frame, width + 0.2)
       expect(pill).toEqual({ ...initial.pill, width, x: left ? edge : edge - width })
       frame = { ...frame, pill }

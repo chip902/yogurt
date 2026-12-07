@@ -211,6 +211,47 @@ private func no(_ b: Bool, _ loc: SourceLocation = #_sourceLocation) { #expect(!
         #expect(rec.summary == nil && rec.uploadedAt == nil)
     }
 
+    @Test(arguments: [0, 85])
+    func trashInTheFirstBufferIsAtomicAndRecoveryHonorsRestore(_ ms: Int) throws {
+        let folder = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = try Store(url: folder.appendingPathComponent("store.sqlite"))
+        var p = RecordingInProgress(id: "brief", startedAt: t0, audioFile: "brief.m4a")
+        p.myNotes = "First thought"
+        p.lines = [.init(startMs: 0, endMs: 50, text: "Hi")]
+        p.trashedAt = t0
+        p.finishedDurationMs = ms
+        let audio = folder.appendingPathComponent(p.audioFile), journal = folder.appendingPathComponent("brief.json")
+        let bytes = Data([1, 2, 3])
+        try bytes.write(to: audio)
+        try JSONEncoder().encode(p).write(to: journal)
+        let recovered = try JSONDecoder().decode(RecordingInProgress.self, from: Data(contentsOf: journal))
+        #expect(recovered.trashedAt == t0 && recovered.finishedDurationMs == ms)
+        func finish() throws {
+            try recovered.finish(in: folder, title: "Brief", durationMs: ms, store: store)
+        }
+        try store.db.run("CREATE TRIGGER fail_trash BEFORE INSERT ON pending_ops BEGIN SELECT RAISE(ABORT, 'test'); END")
+        #expect(throws: DatabaseError.self) { try finish() }
+        #expect(store.meeting(p.id) == nil && store.localRecordings().isEmpty)
+        #expect(try Data(contentsOf: audio) == bytes && FileManager.default.fileExists(atPath: journal.path))
+        try store.db.run("DROP TRIGGER fail_trash")
+        try finish()
+        #expect(store.hasTrashedMeetings && store.meetings().isEmpty)
+        #expect(store.meetings(trashed: true).map(\.trashedAt) == [t0])
+        #expect(store.notes(p.id)?.mine == "First thought")
+        #expect(store.segments(p.id).map(\.text) == ["Hi"])
+        #expect(store.meeting(p.id)?.endedAt == t0.addingTimeInterval(Double(ms == 0 ? 50 : ms) / 1000))
+        #expect(store.staysOnPhone(p.id) == (ms == 0))
+        #expect(FileManager.default.fileExists(atPath: audio.path) == (ms > 0))
+        #expect(!FileManager.default.fileExists(atPath: journal.path))
+        try store.enqueue(PendingOp(Op(kind: .restore, meetingId: p.id)))
+        try finish()
+        #expect(store.meetings().map(\.id) == [p.id])
+        #expect(!store.hasTrashedMeetings)
+        #expect(store.pendingOps().map(\.op.kind) == [.trash, .restore])
+    }
+
     @Test func withoutAKnownLengthTheLastLineSetsTheEnd() {
         var p = RecordingInProgress(id: "r", startedAt: t0, audioFile: "r.m4a")
         p.lines = [.init(startMs: 0, endMs: 42_000, text: "x")]
@@ -247,5 +288,165 @@ private func no(_ b: Bool, _ loc: SourceLocation = #_sourceLocation) { #expect(!
         try store.saveLocalRecording(recording(summary: "## Late draft"))
         #expect(store.notes("p1")?.summary == "## From the computer")
         #expect(store.notes("p1")?.summarySource == .desktop)
+    }
+}
+
+@Suite struct RoomTranscriptTests {
+    private func words(_ bubble: RoomBubble) -> String {
+        [bubble.text, bubble.liveText].filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
+    @Test func everySnapshotKeepsTheLiveBubbleThroughCorrectionsAndFinalization() throws {
+        var transcript = LiveTranscript()
+        transcript.update("The first topic is ready.", startMs: 0, endMs: 1000, isFinal: true)
+        for (partial, final) in [("Next we", false), ("Next we can review", false), ("Next we could review it.", true)] {
+            transcript.update(partial, startMs: 3000, endMs: 5000, isFinal: final)
+            let bubbles = transcript.bubbles()
+            #expect(bubbles.map(\.id) == [0, 1])
+            #expect(bubbles.map(words) == ["The first topic is ready.", partial])
+            #expect(bubbles.allSatisfy { !words($0).isEmpty })
+            #expect(bubbles.last?.startMs == 3000)
+        }
+        #expect(try #require(transcript.bubbles().last).liveText.isEmpty)
+    }
+
+    @Test func continuousSpeechSplitsWithoutRemovingEarlierBubbles() {
+        var transcript = LiveTranscript()
+        var expected = [String]()
+        for i in 0..<200 {
+            let phrase = "We can review the next part of the plan."
+            let before = transcript.bubbles()
+            transcript.update(phrase, startMs: i * 1000, endMs: i * 1000 + 900, isFinal: false)
+            let partial = transcript.bubbles()
+            #expect(Array(partial.map(\.id).prefix(before.count)) == before.map(\.id))
+            #expect(Array(partial.dropLast().map(words).prefix(max(0, before.count - 1))) == before.dropLast().map(words))
+            transcript.update(phrase, startMs: i * 1000, endMs: i * 1000 + 900, isFinal: true)
+            let final = transcript.bubbles()
+            #expect(final.map(\.id) == partial.map(\.id))
+            #expect(final.map(words) == partial.map(words))
+            #expect(final.allSatisfy { !words($0).isEmpty && words($0).count <= RoomBubble.maxCharacters })
+            expected.append(phrase)
+            #expect(final.map(words).joined(separator: " ") == expected.joined(separator: " "))
+        }
+        #expect(transcript.bubbles().count > 20)
+    }
+
+    @Test func oneLongPartialAndFinalHaveTheSameBoundaries() {
+        var transcript = LiveTranscript()
+        let sentence = "We can review this part of the plan."
+        let text = Array(repeating: sentence, count: 100).joined(separator: " ")
+        transcript.update(text, startMs: 0, endMs: 60_000, isFinal: false)
+        let partial = transcript.bubbles()
+        transcript.update(text, startMs: 0, endMs: 60_000, isFinal: true)
+        let final = transcript.bubbles()
+        #expect(partial.map(\.id) == final.map(\.id))
+        #expect(partial.map(words) == final.map(words))
+        #expect(final.map(words).joined(separator: " ") == text)
+        #expect(final.allSatisfy { words($0).count <= RoomBubble.maxCharacters })
+        #expect(final == RoomBubble.group(transcript.settled))
+        // Greedy whole-word boundaries do not depend on how the recognizer batches its results.
+        var phrases = LiveTranscript()
+        for i in 0..<100 { phrases.update(sentence, startMs: i * 600, endMs: (i + 1) * 600, isFinal: true) }
+        #expect(phrases.bubbles().map(words) == final.map(words))
+    }
+
+    @Test func aGrowingPartialKeepsCompletedParagraphsAndSplitsAtASentence() {
+        var transcript = LiveTranscript()
+        let sentence = "We can review this part of the plan."
+        var text = ""
+        for i in 0..<100 {
+            let before = transcript.bubbles()
+            text += text.isEmpty ? sentence : " " + sentence
+            transcript.update(text, startMs: 0, endMs: (i + 1) * 1000, isFinal: false)
+            let after = transcript.bubbles()
+            #expect(Array(after.map(\.id).prefix(before.count)) == before.map(\.id))
+            #expect(Array(after.map(words).prefix(max(0, before.count - 1))) == before.dropLast().map(words))
+            #expect(after.allSatisfy { !words($0).isEmpty && words($0).count <= RoomBubble.maxCharacters })
+        }
+        #expect(transcript.bubbles().first?.liveText == Array(repeating: sentence, count: 8).joined(separator: " "))
+    }
+
+    @Test(arguments: ["你好世界", "กขคง", "👩🏽‍💻", "a"])
+    func textWithoutSpacesHasABoundAndKeepsWholeCharacters(_ unit: String) {
+        let text = String(repeating: unit, count: 400)
+        var transcript = LiveTranscript()
+        transcript.update(text, startMs: 0, endMs: 60_000, isFinal: false)
+        let partial = transcript.bubbles()
+        #expect(partial.count > 1)
+        #expect(partial.allSatisfy { !words($0).isEmpty && words($0).count <= RoomBubble.maxCharacters })
+        #expect(partial.map(words).joined() == text)
+        transcript.update(text, startMs: 0, endMs: 60_000, isFinal: true)
+        #expect(transcript.bubbles().map(words) == partial.map(words))
+        #expect(transcript.bubbles().map(\.id) == partial.map(\.id))
+    }
+
+    @Test func pauseAndLanguageRestartKeepTheDisplayedWordsAndIds() {
+        var transcript = LiveTranscript()
+        transcript.update("One more point", startMs: 0, endMs: 900, isFinal: false)
+        let live = transcript.bubbles()
+        #expect(transcript.bubbles(live: false).map(words) == live.map(words))
+        transcript.restart(at: 1000)
+        #expect(transcript.bubbles().map(\.id) == live.map(\.id))
+        #expect(transcript.bubbles().map(words) == live.map(words))
+        transcript.update("and the next point", startMs: 2000, endMs: 2900, isFinal: false)
+        #expect(transcript.bubbles().map(\.id) == [0, 1])
+        #expect(transcript.bubbles().first?.text == "One more point")
+    }
+
+    @Test func bubblesAndTimeLabelsUseDifferentPausesFromThePreviousEnd() {
+        let bubbles = RoomBubble.group([
+            .init(startMs: 2000, endMs: 6000, text: "One."),
+            .init(startMs: 7499, endMs: 10_000, text: "Two."),
+            .init(startMs: 11_500, endMs: 13_000, text: "Three."),
+            .init(startMs: 42_999, endMs: 44_000, text: "Four."),
+            .init(startMs: 57_000, endMs: 60_000, text: "  "),
+            .init(startMs: 74_000, endMs: 78_000, text: "Five."),
+        ])
+        #expect(bubbles.map(\.text) == ["One. Two.", "Three.", "Four.", "Five."])
+        #expect(bubbles.map(\.startMs) == [2000, 11_500, 42_999, 74_000])
+        #expect(bubbles.map(\.showsTime) == [true, false, false, true])
+    }
+
+    @Test func partialSettlesInTheSameBubbleAndSurvivesSaving() {
+        var transcript = LiveTranscript()
+        transcript.update("Hello.", startMs: 0, endMs: 2000, isFinal: true)
+        transcript.update("¿Qué tal?", startMs: 2800, endMs: 4900, isFinal: false)
+        var live = RoomBubble.group(transcript.lines)
+        RoomBubble.append(transcript.pendingLine!, live: true, to: &live)
+        let saved = RoomBubble.group(transcript.settled)
+        #expect(live.map(\.id) == saved.map(\.id))
+        #expect(live.first?.text == "Hello.")
+        #expect(live.first?.liveText == "¿Qué tal?")
+        #expect(saved.first?.text == "Hello. ¿Qué tal?")
+        #expect(saved.first?.liveText == "")
+        transcript.update("¿Qué tal?", startMs: 2800, endMs: 4900, isFinal: true)
+        #expect(transcript.pendingLine == nil)
+        #expect(RoomBubble.group(transcript.lines) == saved)
+    }
+
+    @Test func aNewBubbleKeepsItsStartWhenTheRecognizerFinalizesMidSentence() {
+        var transcript = LiveTranscript()
+        transcript.update("We were thinking", startMs: 0, endMs: 1000, isFinal: true)
+        transcript.update("maybe Thursday", startMs: 2500, endMs: 4000, isFinal: false)
+        let interrupted = RoomBubble.group(transcript.settled)
+        transcript.update("maybe Thursday", startMs: 2500, endMs: 4000, isFinal: true)
+        #expect(interrupted.map(\.startMs) == [0, 2500])
+        #expect(RoomBubble.group(transcript.lines) == interrupted)
+    }
+
+    @Test func correctionsAndCarriedWordsKeepTheirArrival() {
+        var live = LiveWordArrivals()
+        live.update("We can", at: at(1))
+        live.update("We could ship", at: at(2))
+        #expect(live.words.map(\.arrived) == [at(1), at(1), at(2)])
+        live.update("could ship Thursday.", at: at(3))
+        #expect(live.words.map(\.arrived) == [at(1), at(2), at(3)])
+    }
+
+    @Test(arguments: ["你好，世界！", "«أهلاً بالعالم»", "👍🏽", "", "  It’s  ready."])
+    func wordBoundariesPreserveTheRecognizersText(_ text: String) {
+        var live = LiveWordArrivals()
+        live.update(text, at: at(1))
+        #expect(live.words.map(\.text).joined() == text)
     }
 }

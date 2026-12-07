@@ -1,3 +1,5 @@
+import type { Spoken } from '../../shared/spoken'
+
 /**
  * Parakeet TDT 0.6B v3 (NVIDIA, CC-BY-4.0; run by parakeet-server, the pinned whisper.cpp's own parakeet.h) reads the 25
  * European languages it was trained on better and far faster than whisper. Every other language comes out of it as
@@ -19,6 +21,12 @@ export function parakeetCovers(language: string | null | undefined): boolean {
   const l = language.trim().toLowerCase()
   return NAMES.has(l) || Object.hasOwn(PARAKEET_LANGUAGES, l.split(/[-_]/)[0])
 }
+
+/**
+ * The bigger whisper is wanted next to Parakeet for the spoken language picked: one Parakeet doesn't cover, or
+ * Multi-language on a computer whose own language is one (so its first such meeting is already read well).
+ */
+export const needsWhisper = (spoken: Spoken, locale: string): boolean => !parakeetCovers(spoken === 'multi' ? locale : spoken)
 
 /** YOGURT_ASR=whisper, or "asr": "whisper" in settings.json: Parakeet is never used, as before it existed */
 export function asrKillSwitch(env: Record<string, string | undefined>, settings: { asr?: unknown } = {}): string | null {
@@ -96,6 +104,17 @@ export function garbageSignal(tokens: ParakeetToken[], seconds: number): { flagg
   const tokensPerSecond = seconds > 0 ? tokens.length / seconds : 0
   return { flagged: meanLogprob === null || meanLogprob < GARBAGE_LOGPROB || tokensPerSecond < GARBAGE_TOKENS_PER_S, meanLogprob, tokensPerSecond }
 }
+
+/**
+ * Parakeet has no speech detector: a chime, a notification or a screenshot's shutter on the computer's audio comes out
+ * as a word ("Yeah.", "Oh"), where whisper's own detector finds no speech and writes nothing. Such a reading is unsure:
+ * of seven system sounds of 0.4 to 0.6 s, six gave means of -0.55 to -1.17 (one gave nothing), while 91 of 96 one-word
+ * replies in synthetic voices stayed above -0.5. So a chunk this short read this unsure is given to whisper, which keeps it only where it hears speech.
+ */
+export const BLIP_MAX_MS = 1500
+export const BLIP_LOGPROB = -0.5
+export const shortAndUnsure = (c: { samples: { length: number } }, meanLogprob: number | null): boolean =>
+  c.samples.length / 16 <= BLIP_MAX_MS && meanLogprob !== null && meanLogprob < BLIP_LOGPROB
 
 /**
  * Counts bad chunks in a row per track: ones Parakeet read like a language it doesn't know, and in which whisper heard

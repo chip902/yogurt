@@ -9,12 +9,12 @@ struct RecordView: View {
     /// called with the new meeting's id after Stop
     let saved: (String) -> Void
     var preview = false
+    var trashed: (String) -> Void = { _ in }
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var recording = RecordingController()
     @State private var pickingLanguage = false
     @State private var tab: Tab = .transcript
-    @State private var confirmDiscard = false
     @Environment(\.scenePhase) private var phase
     @FocusState private var typing: Bool
 
@@ -37,20 +37,6 @@ struct RecordView: View {
         .padding(.horizontal, 20)
         .background(Theme.bg)
         .safeAreaInset(edge: .bottom) { controls }
-        .alert(S.discardQuestion, isPresented: $confirmDiscard) {
-            Button(S.keepRecording, role: .cancel) {}
-                .accessibilityIdentifier("record-keep")
-            Button(S.discard, role: .destructive) {
-                Task {
-                    #if DEBUG
-                    if preview { dismiss(); return }
-                    #endif
-                    await recording.discard()
-                    dismiss()
-                }
-            }
-            .accessibilityIdentifier("record-discard-confirm")
-        }
         .sheet(isPresented: $pickingLanguage) {
             SpokenLanguageList(selection: Binding(get: { recording.spokenSelection }, set: { recording.changeLanguage(to: $0) }),
                                hint: S.forThisRecording)
@@ -61,14 +47,45 @@ struct RecordView: View {
         .task {
             #if DEBUG
             if preview {
-                recording.loadPreview()
+                recording.startPreview()
                 pickingLanguage = UserDefaults.standard.bool(forKey: "openRecordLanguage")
+                if UserDefaults.standard.bool(forKey: "previewLongTranscript") {
+                    var partial = ""
+                    for i in 0..<240 {
+                        guard !Task.isCancelled, recording.state.phase == .recording else { break }
+                        partial += partial.isEmpty ? "We can review the next part of the plan." : " We can review the next part of the plan."
+                        let start = 56_000 + (i / 40) * 40_000
+                        let end = 57_000 + i * 1000
+                        recording.previewTranscript(partial, startMs: start, endMs: end)
+                        try? await Task.sleep(for: .milliseconds(250))
+                        if i % 40 == 39 {
+                            recording.previewTranscript(partial, startMs: start, endMs: end, isFinal: true)
+                            partial = ""
+                        }
+                    }
+                    return
+                }
+                for phrase in ["Leo said he", "Leo says he can", "Leo said he can review it on"] {
+                    guard !Task.isCancelled, recording.state.phase == .recording else { break }
+                    recording.previewTranscript(phrase)
+                    try? await Task.sleep(for: .milliseconds(750))
+                }
                 return
             }
             #endif
-            await recording.start(model: model)
+            if let active = RecordingController.active {
+                recording = active
+            } else {
+                recording = RecordingController.acquire(model: model)
+                await recording.start(model: model)
+            }
         }
         .onChange(of: phase) { _, now in if now == .active { recording.cameBack() } }
+        .onChange(of: recording.savedMeetingID) { _, id in
+            guard let id else { return }
+            dismiss()
+            if recording.movedToTrash { trashed(id) } else { saved(id) }
+        }
     }
 
     // MARK: - Timer and level
@@ -101,10 +118,9 @@ struct RecordView: View {
                 Spacer(minLength: 8)
                 if recording.state.isLive {
                     Menu {
-                        Button(role: .destructive) { confirmDiscard = true } label: {
-                            Label(S.discard, systemImage: "trash")
-                        }
-                        .accessibilityIdentifier("record-discard")
+                        Button(S.moveToTrash, systemImage: "trash", role: .destructive) { Task { await stop(moveToTrash: true) } }
+                        .tint(Color(uiColor: .systemRed))
+                        .accessibilityIdentifier("record-move-to-trash")
                     } label: {
                         Image(systemName: "ellipsis")
                             .foregroundStyle(Theme.ink)
@@ -115,19 +131,8 @@ struct RecordView: View {
                     .accessibilityIdentifier("record-more")
                 }
             }
-            HStack(alignment: .center, spacing: 14) {
-                TimelineView(.periodic(from: .now, by: 0.25)) { context in
-                    Text(elapsed(recording.state.elapsed(at: context.date)))
-                        .font(.largeTitle.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(Theme.heading)
-                        .contentTransition(.numericText())
-                        .accessibilityLabel(S.recordedTime)
-                        .accessibilityValue(elapsed(recording.state.elapsed(at: context.date)))
-                }
-                LevelMeter(level: { recording.level }, still: recording.state.phase != .recording)
-                    .frame(height: 24)
-                    .accessibilityLabel(S.micLevel)
-            }
+            RecordingMeter(elapsedAt: { recording.state.elapsed(at: $0) },
+                           level: { recording.level }, still: recording.state.phase != .recording)
             if let notice = recording.transcriptNotice {
                 Text(notice).font(.footnote).foregroundStyle(Theme.muted).multilineTextAlignment(.leading)
                     .padding(.top, 4)
@@ -254,59 +259,105 @@ struct RecordView: View {
         }
     }
 
-    private func stop() async {
+    private func stop(moveToTrash: Bool = false) async {
         typing = false
         #if DEBUG
-        if preview { dismiss(); return }
-        #endif
-        if let id = await recording.stop(model: model) {
+        if preview {
+            if moveToTrash {
+                guard recording.trashPreview(model: model) else { return }
+                trashed(recording.id)
+            }
             dismiss()
-            saved(id)
+            return
         }
+        #endif
+        _ = await recording.stop(model: model, moveToTrash: moveToTrash)
     }
-
-    private func elapsed(_ s: TimeInterval) -> String { Format.offset(Int(s * 1000)) }
 }
 
-/// The transcript as it's heard: settled lines fade in, the words still changing sit below in a softer colour.
+/// The recording timer and its live microphone meter, also shown in onboarding.
+struct RecordingMeter: View {
+    let elapsedAt: (Date) -> TimeInterval
+    let level: () -> Double
+    let still: Bool
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 14) {
+            TimelineView(.periodic(from: .now, by: 0.25)) { context in
+                Text(Format.offset(Int(elapsedAt(context.date) * 1000)))
+                    .font(.largeTitle.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(Theme.heading)
+                    .contentTransition(.numericText())
+                    .accessibilityLabel(S.recordedTime)
+                    .accessibilityValue(Format.offset(Int(elapsedAt(context.date) * 1000)))
+            }
+            LevelMeter(level: level, still: still)
+                .frame(height: 24)
+                .accessibilityLabel(S.micLevel)
+        }
+    }
+}
+
 struct LiveTranscriptView: View {
     let transcript: LiveTranscript
     let live: Bool
+    @State private var position = ScrollPosition(edge: .bottom)
+    @State private var following = true
+    @State private var atBottom = true
 
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 5) {
                 if transcript.lines.isEmpty && transcript.volatile.isEmpty {
                     Text(live ? S.listening : S.transcriptWaiting)
                         .font(.subheadline).foregroundStyle(Theme.muted)
                 }
-                ForEach(Array(transcript.lines.enumerated()), id: \.offset) { _, line in
-                    HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        Text(Format.offset(line.startMs))
-                            .font(.caption.monospacedDigit()).foregroundStyle(Theme.muted)
-                            .frame(minWidth: 36, alignment: .leading)
-                        Text(line.text).font(.body).foregroundStyle(Theme.written).lineSpacing(4)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
-                    }
-                    .transition(.opacity)
-                }
-                if !transcript.volatile.isEmpty {
-                    HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        Color.clear.frame(width: 36, height: 1)
-                        Text(transcript.volatile).font(.body).foregroundStyle(Theme.muted).lineSpacing(4)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .id("volatile")
-                    .transition(.opacity)
+                ForEach(transcript.bubbles(live: live)) { bubble in
+                    RoomTranscriptBubble(bubble: bubble)
+                        .accessibilityIdentifier("record-bubble-\(bubble.id)")
                 }
             }
             .padding(.top, 16).padding(.bottom, 24)
-            .animation(.easeOut(duration: 0.35), value: transcript.lines.count)
         }
-        .defaultScrollAnchor(.bottom)
+        .scrollPosition($position)
         .defaultScrollAnchor(.top, for: .alignment)
+        .onScrollGeometryChange(for: Bool.self) { geometry in
+            geometry.contentSize.height - geometry.visibleRect.maxY <= 44
+        } action: { _, bottom in
+            atBottom = bottom
+        }
+        .onScrollPhaseChange { _, phase, context in
+            switch phase {
+            case .tracking, .interacting, .decelerating:
+                following = false
+            case .idle:
+                following = context.geometry.contentSize.height - context.geometry.visibleRect.maxY <= 44
+                if following { position.scrollTo(edge: .bottom) }
+            case .animating: break
+            @unknown default: break
+            }
+        }
+        .onScrollGeometryChange(for: CGFloat.self) { $0.contentSize.height } action: { _, _ in
+            if following { position.scrollTo(edge: .bottom) }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if !following && !atBottom {
+                Button {
+                    following = true
+                    position.scrollTo(edge: .bottom)
+                } label: {
+                    Label(S.jumpToLatest, systemImage: "arrow.down")
+                        .labelStyle(.iconOnly)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(Theme.ink)
+                        .frame(width: 44, height: 44)
+                        .background(Theme.card, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("record-jump-to-latest")
+                .padding(.bottom, 8)
+            }
+        }
         .scrollIndicators(.hidden)
     }
 }
@@ -357,15 +408,16 @@ final class WaveBox {
 }
 
 #if DEBUG
-extension RecordingController {
-    /// A made-up meeting for checking the screen in the simulator, where there's no microphone.
-    func loadPreview() {
-        startPreview()
-        for (i, line) in ["So the plan is to ship the beta on Thursday.", "Maya, can you write the post by Wednesday?",
-                          "Yes, I'll send a draft tomorrow morning.", "Great. And the pricing page needs the new tiers."].enumerated() {
-            previewLine(line, at: i * 6000)
+extension LiveTranscript {
+    static var roomPreview: Self {
+        var transcript = Self()
+        for (ms, text) in [(0, "So the plan is to ship the beta on Thursday."),
+                           (5400, "Maya, can you write the post by Wednesday?"),
+                           (12_500, "Yes, I'll send a draft tomorrow morning."),
+                           (49_000, "Great. And the pricing page needs the new tiers.")] {
+            transcript.update(text, startMs: ms, endMs: ms + 5000, isFinal: true)
         }
-        previewVolatile("Leo said he can review it on")
+        return transcript
     }
 }
 #endif

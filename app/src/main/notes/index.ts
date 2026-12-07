@@ -29,6 +29,11 @@ export function hookNotes(p: {
   transcribed: (id: string) => Promise<void>
   /** the names from the call are on its lines (callNames) */
   named?: (id: string) => Promise<void>
+  /**
+   * the other voices are told apart and named (voices/), once the meeting is finished: after the call's names. It
+   * resolves by itself when that takes too long (voices.forSummary); failing, the notes are written all the same
+   */
+  voiced?: (id: string) => Promise<void>
   /** the language most of the meeting was in, when the transcription knows it */
   language: (id: string) => string | null
   /** read when writing, so regenerations use the current default */
@@ -227,7 +232,7 @@ export function hookNotes(p: {
 
   const queueWrite = (id: string, note?: string, allowPartial = false) => {
     const meeting = p.store.meeting(id)
-    if (meeting?.transcriptionPending && (meeting.transcriptionState || meeting.source==='audio-file') && !allowPartial) return Promise.resolve()
+    if (meeting?.transcriptionPending && (meeting.transcriptionDeferred || meeting.transcriptionState || meeting.source==='audio-file') && !allowPartial) return Promise.resolve()
     console.info('NOTES', `queued the notes of ${id}`)
     stopped.delete(id)
     set(id, 'waiting')
@@ -237,12 +242,16 @@ export function hookNotes(p: {
   /** each meeting's notes after it stopped, until they are written */
   const afterStop = new Map<string, Promise<void>>()
   p.onStop((m) => {
+    // The saved recording queues its notes when the full transcript is ready.
+    if (m.transcriptionDeferred || m.summaryManual) return
     stopped.delete(m.id)
     set(m.id, 'waiting')
     const done = Promise.resolve().then(async () => {
       await p.transcribed(m.id)
       // the names from the call are quick; a stuck pass never holds the notes back for long
       if (p.named) await upTo(p.named(m.id), p.namesWaitMs ?? NAMES_WAIT_MS)
+      // then who is who by voice, so the summary is written with them (resumed meanwhile: it waits for the next stop)
+      if (p.voiced && !resuming.has(m.id) && afterStop.get(m.id) === done) await Promise.resolve().then(() => p.voiced!(m.id)).catch((e) => console.error('telling the voices apart failed; the notes are written without them', e))
       if (!resuming.has(m.id) && afterStop.get(m.id) === done) await queueWrite(m.id)
     }).catch((e) => console.error('notes after the meeting failed', e)).finally(() => { if (afterStop.get(m.id) === done) afterStop.delete(m.id) })
     afterStop.set(m.id, done)
@@ -300,6 +309,7 @@ export function hookNotes(p: {
      * again on their own, once the changes settle, out of sight. Edited notes keep the "People changed" hint instead.
      */
     applyPeople(id: string, retitle = true) {
+      if (p.store.meeting(id)?.summaryManual) { p.send(view(id)); return }
       const refreshTitle = retitle || rewriteTimers.has(id)
       clearTimeout(rewriteTimers.get(id)); rewriteTimers.delete(id)
       const due = () => { const n = currentNotes(id); return !resuming.has(id) && p.store.meeting(id)?.state !== 'recording' && n.enhanced != null && !n.edited && !live.has(id) && !rewriting.has(id) && changedMembership(id) != null }
@@ -354,7 +364,7 @@ export function hookNotes(p: {
     },
     /** at launch: meetings a quit or crash left without notes get them now, one at a time */
     recover() {
-      for (const m of p.store.unenhancedMeetings()) if (!live.has(m.id) && !resuming.has(m.id)) void queueWrite(m.id)
+      for (const m of p.store.unenhancedMeetings()) if (!m.summaryManual && !live.has(m.id) && !resuming.has(m.id)) void queueWrite(m.id)
     },
   }
   return notes

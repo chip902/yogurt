@@ -21,8 +21,16 @@ public final class Store {
         // no stored data to carry over before 1.0: version 0 is a new file
         let version = try db.query("PRAGMA user_version").first?.first?.int ?? 0
         // a file from a newer build (the app went back a version): reading it as this one could lose data
-        guard version <= 2 else { throw DatabaseError(code: SQLITE_CANTOPEN, message: "store version \(version) is newer than this app") }
-        if version == 1 { try addOneMic(); return }
+        guard version <= 5 else { throw DatabaseError(code: SQLITE_CANTOPEN, message: "store version \(version) is newer than this app") }
+        if version == 1 { try addOneMic() }
+        if (1...3).contains(version) { try upgradeSearch(); return }
+        if version == 4 {
+            try db.transaction {
+                try refreshSnippetLines()
+                try db.run("PRAGMA user_version = 5")
+            }
+            return
+        }
         guard version == 0 else { return }
         try db.transaction {
             for sql in [
@@ -47,6 +55,7 @@ public final class Store {
                 "PRAGMA user_version = 1",
             ] { try db.run(sql) }
             try addOneMic()
+            try upgradeSearch()
         }
     }
 
@@ -56,6 +65,22 @@ public final class Store {
         try db.transaction {
             try db.run("CREATE TABLE one_mic (meeting_id TEXT PRIMARY KEY)")
             try db.run("PRAGMA user_version = 2")
+        }
+    }
+
+    private func upgradeSearch() throws {
+        try db.transaction {
+            try db.run("DROP TABLE search")
+            try db.run("CREATE VIRTUAL TABLE search USING fts5 (meeting_id UNINDEXED, title, attendees, mine, summary, transcript, tokenize = 'unicode61 remove_diacritics 2')")
+            // A stable integer document ID lets FTS replace one meeting without scanning every transcript.
+            try db.run("CREATE TABLE search_documents (rowid INTEGER PRIMARY KEY, meeting_id TEXT NOT NULL UNIQUE, title_key TEXT NOT NULL)")
+            try db.run("CREATE TABLE search_attendees (meeting_id TEXT NOT NULL, person_key TEXT NOT NULL, name TEXT, domain TEXT, PRIMARY KEY (meeting_id, person_key))")
+            try db.run("CREATE INDEX search_people ON search_attendees (person_key, meeting_id)")
+            try db.run("CREATE INDEX search_companies ON search_attendees (domain, meeting_id)")
+            try db.run("CREATE INDEX search_contact_email ON people (lower(trim(email)))")
+            try db.run("CREATE INDEX active_meeting_dates ON meetings (started_at DESC, id) WHERE trashed_at IS NULL")
+            try reindex(Set(try db.query("SELECT id FROM meetings").compactMap { $0[0].string }))
+            try db.run("PRAGMA user_version = 5")
         }
     }
 
@@ -82,7 +107,7 @@ public final class Store {
     /// from 0. Edits not yet sent and meetings recorded here stay.
     public func resetForNewEpoch() throws {
         try db.transaction {
-            for table in ["meetings", "notes", "segments", "one_mic", "folders", "folder_members", "people", "search"] {
+            for table in ["meetings", "notes", "segments", "one_mic", "folders", "folder_members", "people", "search", "search_documents", "search_attendees"] {
                 try db.run("DELETE FROM \(table)")
             }
             try db.run("DELETE FROM meta WHERE key IN ('cursor', 'epoch')")
@@ -95,6 +120,7 @@ public final class Store {
     /// exist nowhere else), as drafts again, with the edits made to them: those go to whichever computer gets them.
     public func forgetDesktop() throws {
         try db.transaction {
+            try db.run("DELETE FROM meta WHERE key LIKE 'deletedAudio:%' AND substr(key, length('deletedAudio:') + 1) NOT IN (\(Self.notUploaded))")
             try db.run("DELETE FROM pending_ops WHERE meeting_id NOT IN (\(Self.notUploaded))")
             try db.run("DELETE FROM op_aliases WHERE live_id NOT IN (SELECT id FROM pending_ops)")
             try resetForNewEpoch()
@@ -115,6 +141,11 @@ public final class Store {
             // skip just this one, so one odd record can't stall sync at the same cursor forever
             log("skipped an undecodable \(change.entity) change, id \(id)")
             return
+        }
+        if change.entity == "people" {
+            let key = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let meetings = try db.query("SELECT meeting_id FROM search_attendees WHERE person_key = ?", [.text(key)])
+            touched.formUnion(meetings.compactMap { $0[0].string })
         }
         switch change.record {
         case .meeting(let r):
@@ -187,7 +218,11 @@ public final class Store {
 
     // MARK: - Reading
 
-    /// Newest first. Trashed meetings only when `trashed` is true.
+    public var hasTrashedMeetings: Bool {
+        (try? db.query("SELECT 1 FROM meetings WHERE trashed_at IS NOT NULL LIMIT 1").first) != nil
+    }
+
+    /// Newest first. The Trash and the active library are separate lists.
     public func meetings(folder: String? = nil, trashed: Bool = false) -> [Meeting] {
         let join = folder == nil ? "" : "JOIN folder_members f ON f.meeting_id = m.id AND f.folder_id = ?"
         let rows = (try? db.query("""
@@ -246,10 +281,10 @@ public final class Store {
             .map { Person(email: $0[0].string ?? "", displayName: $0[1].string) }
     }
 
-    private static let meetingColumns = "m.id, m.title, m.started_at, m.ended_at, m.attendees, m.app, m.trashed_at, m.language, "
+    static let meetingColumns = "m.id, m.title, m.started_at, m.ended_at, m.attendees, m.app, m.trashed_at, m.language, "
         + "EXISTS (SELECT 1 FROM one_mic o WHERE o.meeting_id = m.id)"
 
-    private func meeting(row r: [SQLValue]) -> Meeting {
+    func meeting(row r: [SQLValue]) -> Meeting {
         Meeting(id: r[0].string ?? "", title: r[1].string ?? "", startedAt: date(r[2].int ?? 0), endedAt: r[3].int.map(date),
                 attendees: (try? JSONDecoder().decode([Attendee].self, from: Data((r[4].string ?? "[]").utf8))) ?? [],
                 app: r[5].string, trashedAt: r[6].int.map(date), language: r[7].string, oneMic: r[8].int == 1)
@@ -353,6 +388,36 @@ public final class Store {
 
     // MARK: - Recorded on the phone
 
+    /// Commit a finished recording and its initial Trash operation together. A leftover journal may replay after Restore.
+    public func finishRecording(_ rec: LocalRecording, trashedAt: Date?, hasAudio: Bool) throws {
+        try db.transaction {
+            guard try localRecording(rec.id) == nil else { return }
+            try saveLocalRecording(rec)
+            if !hasAudio { try markAudioDeleted(rec.id) }
+            if let trashedAt {
+                try enqueue(PendingOp(Op(kind: .trash, meetingId: rec.id), createdAt: trashedAt))
+            }
+        }
+    }
+
+    /// The receipt marker and recording commit together, including across a later meeting deletion.
+    public func importWatchRecording(_ rec: LocalRecording, fingerprint: String) throws {
+        var rec = rec
+        rec.source = .watch
+        try db.transaction {
+            let key = "watchReceipt:" + rec.id
+            if let saved = meta(key) {
+                guard saved == fingerprint else { throw DatabaseError(code: SQLITE_CONSTRAINT, message: "watch recording identity conflict") }
+                return
+            }
+            guard try localRecording(rec.id) == nil, meeting(rec.id) == nil else {
+                throw DatabaseError(code: SQLITE_CONSTRAINT, message: "recording identity already exists")
+            }
+            try saveLocalRecording(rec)
+            try setMeta(key, fingerprint)
+        }
+    }
+
     /// Keeps (or updates) a recording and shows it as a draft meeting until the desktop sends its own.
     public func saveLocalRecording(_ rec: LocalRecording) throws {
         try db.transaction {
@@ -362,13 +427,36 @@ public final class Store {
         }
     }
 
+    /// A local choice: opening this note again must not fetch the deleted audio from the computer.
+    public func audioDeleted(_ id: String) -> Bool { meta("deletedAudio:" + id) != nil }
+
+    public func markAudioDeleted(_ id: String) throws { try setMeta("deletedAudio:" + id, "1") }
+
+    public func awaitsFirstUpload(_ id: String) -> Bool {
+        (try? db.query("SELECT 1 FROM meetings WHERE id = ? AND source = 'phone' AND id IN (\(Self.notUploaded))", [.text(id)]).first) != nil
+    }
+
+    public func staysOnPhone(_ id: String) -> Bool { audioDeleted(id) && awaitsFirstUpload(id) }
+
+    public func localRecording(_ id: String) throws -> LocalRecording? {
+        guard let data = try db.query("SELECT data FROM local_recordings WHERE id = ?", [.text(id)]).first?.first?.string else { return nil }
+        return try decodeRecording(data)
+    }
+
     public func localRecordings() -> [LocalRecording] { (try? loadRecordings()) ?? [] }
+
+    private func decodeRecording(_ data: String) throws -> LocalRecording {
+        var rec = try JSONDecoder().decode(LocalRecording.self, from: Data(data.utf8))
+        // Older watch imports already have a durable receipt, even without the source field.
+        if meta("watchReceipt:" + rec.id) != nil { rec.source = .watch }
+        return rec
+    }
 
     /// Throws when SQLite does, so a write built on this list never commits from an empty one. A row that no longer
     /// decodes is logged and kept, for a later build to read.
     private func loadRecordings() throws -> [LocalRecording] {
         try db.query("SELECT id, data FROM local_recordings ORDER BY started_at, id").compactMap { r in
-            do { return try JSONDecoder().decode(LocalRecording.self, from: Data((r[1].string ?? "").utf8)) } catch {
+            do { return try decodeRecording(r[1].string ?? "") } catch {
                 log("a local recording does not decode, id \(r[0].string ?? "")")
                 return nil
             }
@@ -435,6 +523,6 @@ public final class Store {
 }
 
 private func ms(_ v: Double) -> Int64 { clampedInt64(v) }
-private func ms(_ d: Date) -> Int64 { clampedInt64(d.timeIntervalSince1970 * 1000) }
+func ms(_ d: Date) -> Int64 { clampedInt64(d.timeIntervalSince1970 * 1000) }
 private func date(_ ms: Int64) -> Date { Date(timeIntervalSince1970: Double(ms) / 1000) }
-private func json<T: Encodable>(_ v: T) -> String { String(decoding: (try? JSONEncoder().encode(v)) ?? Data("null".utf8), as: UTF8.self) }
+func json<T: Encodable>(_ v: T) -> String { String(decoding: (try? JSONEncoder().encode(v)) ?? Data("null".utf8), as: UTF8.self) }

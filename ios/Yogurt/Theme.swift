@@ -21,9 +21,6 @@ enum Theme {
     static let rowPressed = dynamic(0xF0F0F1, 0x262628)
     static let live = dynamic(0x416D48, 0xAED4B5)
     static let danger = dynamic(0xB63C4D, 0xF098A5)
-    /// the onboarding pictures' purple, as on desktop's first run
-    static let art = dynamic(0x7142E8, 0xA48BF4)
-    static let artSoft = dynamic(0xEEE9FC, 0x2D2445)
 
     private static func dynamic(_ light: UInt32, _ dark: UInt32) -> Color {
         Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(hex: dark) : UIColor(hex: light) })
@@ -39,14 +36,16 @@ extension UIColor {
 
 /// A full-width purple button, like desktop's primary buttons.
 struct PrimaryButtonStyle: ButtonStyle {
+    var background: Color = Theme.accent
+    var foreground: Color = Theme.onAccent
     @Environment(\.isEnabled) private var enabled
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.body.weight(.semibold))
-            .foregroundStyle(enabled ? Theme.onAccent : Theme.accent)
+            .foregroundStyle(enabled ? foreground : Theme.accent)
             .padding(.horizontal, 22)
             .frame(maxWidth: .infinity, minHeight: 52)
-            .background(enabled ? Theme.accent : Theme.accentSoft, in: Capsule())
+            .background(enabled ? background : Theme.accentSoft, in: Capsule())
             .opacity(configuration.isPressed ? 0.85 : 1)
             .scaleEffect(configuration.isPressed ? 0.98 : 1)
             .animation(.easeOut(duration: 0.12), value: configuration.isPressed)

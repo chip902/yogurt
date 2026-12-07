@@ -13,6 +13,8 @@ export function createSavedTranscriptions(d: {
   transcribe: (id: string, tracks: Partial<Record<Track,AsyncIterable<Float32Array>>>, options: RecordedOptions) => Promise<boolean>
   draft?: (id:string) => void
   changed: (id: string,replaced?:boolean) => void; summarize: (id: string) => void
+  /** a recording's transcript is whole (new, or put in place of the old one): whether or not a summary follows */
+  transcribed?: (id: string) => void
 }) {
   let running: { id:string; abort:AbortController; stopped:boolean } | undefined
   let draining=false, quitting=false
@@ -21,6 +23,8 @@ export function createSavedTranscriptions(d: {
   const pump=async()=>{
     if(draining||quitting)return
     draining=true
+    /** a meeting held back only by its live transcript: waiting for it is not progress to reschedule on */
+    let heldByLive=false
     try {
       // a waiting label on a meeting whose transcript got done some other way would stay up for good (#127)
       for(const id of d.store.clearFinishedTranscriptionStates())d.changed(id)
@@ -28,8 +32,8 @@ export function createSavedTranscriptions(d: {
         if(quitting)break
         const id=meeting.id
         const current=d.store.meeting(id)
-        if(!current||current.trashedAt!=null||['stopped','error','preparing','done'].includes(current.transcriptionState??''))continue
-        if(d.live?.(id))continue
+        if(!current||current.trashedAt!=null||['manual','stopped','error','preparing','done'].includes(current.transcriptionState??''))continue
+        if(d.live?.(id)){heldByLive=true;continue}
         if(d.recording()){set(id,'waiting-recording');continue}
         if(!d.ready()){set(id,'waiting-model');continue}
         const job={id,abort:new AbortController(),stopped:false};running=job;set(id,'transcribing')
@@ -47,19 +51,21 @@ export function createSavedTranscriptions(d: {
           if(!complete)throw new Error('Saved transcription incomplete')
           if(meeting.transcriptionAgain&&!d.store.transcriptionDraft(id).some(line=>!line.hidden&&line.text.trim())){d.store.cancelTranscriptionReplacement(id);d.changed(id);continue}
           if(meeting.transcriptionAgain)d.store.commitTranscriptionDraft(id)
-          else d.store.updateMeeting(id,{transcriptionPending:false,transcriptionState:'done'})
+          else d.store.updateMeeting(id,{transcriptionPending:false,transcriptionDeferred:false,transcriptionState:'done'})
+          d.store.clearRecordingSpeakers(id)
           d.changed(id,!!meeting.transcriptionAgain)
+          d.transcribed?.(id)
           // Replacing a transcript must not overwrite an existing or edited summary.
           // a phone recording's draft notes are rewritten once, by this computer's notes model
           const phoneDraft=isPhoneDraft(d.store.meeting(id))
           if(phoneDraft)phoneDraftReplaced(d.store,id)
-          if(phoneDraft||!d.store.notes(id).enhanced?.trim())d.summarize(id)
+          if(!meeting.summaryManual && (phoneDraft||(!meeting.transcriptionAgain && meeting.transcriptionDeferred)||!d.store.notes(id).enhanced?.trim()))d.summarize(id)
         } catch(error) {
           if(d.store.meeting(id)){if(job.stopped)stopped(id);else set(id,job.abort.signal.aborted?'queued':'error')}
           if(!job.abort.signal.aborted)console.error('Saved transcription failed',id,error)
         } finally { if(running===job)running=undefined }
       }
-    } finally {draining=false;if(!quitting&&!d.recording()&&d.ready()&&d.store.untranscribedMeetings().some(m=>m.transcriptionState==='queued'))queueMicrotask(()=>void pump())}
+    } finally {draining=false;if(!quitting&&!heldByLive&&!d.recording()&&d.ready()&&d.store.untranscribedMeetings().some(m=>m.transcriptionState==='queued'))queueMicrotask(()=>void pump())}
   }
   return {
     async start(id:string,again=false) {

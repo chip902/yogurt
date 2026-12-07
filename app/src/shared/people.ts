@@ -7,6 +7,16 @@ export function matchingOwnEmail(people: Person[], emails: string[]): string | n
 }
 
 export const personEmail = (email: string) => email.trim().toLowerCase()
+/**
+ * A booked room or other resource on an invite, never a guest. Only what the source states, never a guess from a name:
+ * its participant type (iCal CUTYPE) is ROOM or RESOURCE, or its address is a Google Workspace resource's. A name-only
+ * entry counts when the name is that address.
+ */
+export function isRoom(person: { name?: string | null; email?: string | null }, type?: unknown): boolean {
+  if (typeof type === 'string' && /^(room|resource)$/i.test(type.trim())) return true
+  const address = (person.email?.trim() || person.name?.trim() || '').replace(/^mailto:/i, '')
+  return /^[^\s@<>]+@resource\.calendar\.google\.com$/i.test(address)
+}
 export const attendeePrivacy = (focused: boolean, text: string) => focused || text.includes('@')
 const membershipPrefix = 'members:'
 function membership(keys: string[]) {
@@ -41,14 +51,30 @@ export function resolvedPersonName(email: string, display: string | null, seen: 
   return names[0] || fallback
 }
 
+/** One email-only attendee, never an ambiguous match. Callers exclude the owner and explicit display-name overrides. */
+export function matchingEmailAttendee(name: string, people: Person[]): Person | undefined {
+  const fold = (s: string) => s.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
+  const words = fold(name).trim().split(/\s+/), first = words[0], last = words.at(-1)!
+  if (!first) return
+  const locals = words.length === 1 ? [first] : [first, `${first}.${last}`, `${first}_${last}`, `${first}-${last}`, first + last, Array.from(first)[0] + last, first + Array.from(last)[0], `${last}.${first}`, last]
+  const matches = people.filter(p => {
+    const email = normalizedEmail(p.email)
+    return email && (personEmail(p.name) === email || echoesEmail(p.name.trim(), emailName(email))) && locals.includes(fold(email.split('@')[0]))
+  })
+  return matches.length === 1 ? matches[0] : undefined
+}
+
+const personalDomains = new Set(['gmail.com', 'outlook.com', 'hotmail.com', 'icloud.com', 'yahoo.com', 'proton.me', 'protonmail.com', 'mail.example'])
+export function companyDomain(person: Person): string {
+  const domain = normalizedEmail(person.email)?.split('@')[1]
+  return domain && !personalDomains.has(domain) ? domain : ''
+}
+
 // shortcut: company labels use domain text, use verified organization metadata when available.
 export function groupPeople<Row extends { p: Person }>(rows: Row[]) {
   const groups = new Map<string, { domain: string; label: string; people: Row[] }>()
-  const personal = new Set(['gmail.com', 'outlook.com', 'hotmail.com', 'icloud.com', 'yahoo.com', 'proton.me', 'protonmail.com', 'mail.example'])
   for (const row of rows) {
-    const email = row.p.email?.trim().toLowerCase() ?? ''
-    const match = /^[^\s@]+@([^\s@]+\.[^\s@]+)$/.exec(email)
-    const domain = match && !personal.has(match[1]) ? match[1] : ''
+    const domain = companyDomain(row.p)
     const label = domain ? domain.split('.')[0].replace(/[-_]+/g, ' ').replace(/\b\w/g, c => c.toUpperCase()) : ''
     if (!groups.has(domain)) groups.set(domain, { domain, label, people: [] })
     groups.get(domain)!.people.push(row)

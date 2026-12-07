@@ -5,8 +5,8 @@ import Foundation
 public struct LiveTranscript: Sendable, Equatable {
     /// a line is closed at a sentence end past this many characters, so a long run doesn't become one wall of text
     public static let maxLine = 280
-    /// a pause this long starts a new line
-    static let newLineAfterMs = 2500
+    /// Keep the Mac bubble boundary when the recognizer turns a partial phrase into a saved line.
+    static let newLineAfterMs = 1500
 
     public private(set) var lines: [LocalRecording.Line] = []
     /// what is being heard now; it may still change
@@ -14,6 +14,7 @@ public struct LiveTranscript: Sendable, Equatable {
     private var volatileStart = 0
     private var volatileEnd = 0
     private var recognizerOffsetMs = 0
+    private var finalizedBubbles: [RoomBubble] = []
 
     public init() {}
 
@@ -22,6 +23,7 @@ public struct LiveTranscript: Sendable, Equatable {
         lines = settled
         volatile = ""
         recognizerOffsetMs = offsetMs
+        finalizedBubbles = RoomBubble.group(lines)
     }
 
     public mutating func update(_ text: String, startMs relativeStart: Int, endMs relativeEnd: Int, isFinal: Bool) {
@@ -44,13 +46,26 @@ public struct LiveTranscript: Sendable, Equatable {
         } else {
             lines.append(.init(startMs: start, endMs: end, text: t))
         }
+        finalizedBubbles = RoomBubble.group(lines)
     }
 
     /// Everything heard, the still-changing words too: what is saved if the recording stops now.
     public var settled: [LocalRecording.Line] {
-        guard !volatile.isEmpty else { return lines }
+        guard let pendingLine else { return lines }
+        return lines + [pendingLine]
+    }
+
+    public var pendingLine: LocalRecording.Line? {
+        guard !volatile.isEmpty else { return nil }
         let start = max(volatileStart, lines.last?.endMs ?? 0)
-        return lines + [.init(startMs: start, endMs: max(volatileEnd, start), text: volatile)]
+        return .init(startMs: start, endMs: max(volatileEnd, start), text: volatile)
+    }
+
+    /// Read finals and the partial from one snapshot so finalization never leaves a frame without its words.
+    public func bubbles(live: Bool = true) -> [RoomBubble] {
+        var result = finalizedBubbles
+        if let pendingLine { RoomBubble.append(pendingLine, live: live, to: &result) }
+        return result
     }
 
     private func joins(_ last: LocalRecording.Line, _ next: String, _ start: Int) -> Bool {

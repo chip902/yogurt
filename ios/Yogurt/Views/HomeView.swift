@@ -9,16 +9,19 @@ enum Route: Hashable {
     case cited(String, String)
     case search
     /// Ask across meetings; with a meeting id, about that meeting first
-    case ask(String?)
+    case ask(String?, question: String? = nil)
 }
 
 /// Meetings by day, newest first, with the connection always showing at the top.
 struct HomeView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.undoManager) private var undoManager
     @State private var path: [Route] = []
-    @State private var folder: String?
+    @State private var filter = MeetingFilter.all
+    @State private var trashNotice: (id: UUID, text: String)?
     @State private var showSettings = false
     @State private var showConnect = false
+    @AccessibilityFocusState private var recordFocused: Bool
     @State private var showRecord = false
     @Environment(\.scenePhase) private var phase
 
@@ -28,43 +31,75 @@ struct HomeView: View {
                 .toolbar(.hidden, for: .navigationBar)
                 .navigationDestination(for: Route.self) { route in
                     switch route {
-                    case .meeting(let id): NoteView(meetingId: id)
-                    case .transcript(let id, let atMs): NoteView(meetingId: id, atMs: atMs)
-                    case .cited(let id, let claim): NoteView(meetingId: id, claim: claim)
-                    case .search: SearchView(open: { path.append(.meeting($0)) })
-                    case .ask(let id): AskView(meetingId: id)
+                    case .meeting(let id): NoteView(meetingId: id, trashed: didTrash)
+                    case .transcript(let id, let atMs): NoteView(meetingId: id, atMs: atMs, trashed: didTrash)
+                    case .cited(let id, let claim): NoteView(meetingId: id, claim: claim, trashed: didTrash)
+                    case .search:
+                        SearchView(open: { path.append(.meeting($0)) }, ask: { path.append(.ask(nil, question: $0)) })
+                            .id(model.storeFolder)
+                    case .ask(let id, let question): AskView(meetingId: id, searchQuestion: question)
                     }
                 }
+        }
+        .overlay(alignment: .bottom) {
+            if let trashNotice { NoteToast(text: trashNotice.text) }
+        }
+        .task(id: trashNotice?.id) {
+            guard trashNotice != nil else { return }
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            withAnimation { trashNotice = nil }
         }
         .sheet(isPresented: $showSettings) { SettingsView() }
         .sheet(isPresented: $showConnect) { ConnectSheet() }
         .fullScreenCover(isPresented: $showRecord) {
             RecordView(saved: { path.append(.meeting($0)) },
-                       preview: UserDefaults.standard.bool(forKey: "previewRecording"))
+                       preview: RecordingController.active == nil && UserDefaults.standard.bool(forKey: "previewRecording"), trashed: didTrash)
         }
         .onAppear(perform: applyLaunch)
         // recordings a crash left behind, and notes not written yet
-        .task(id: phase) { if phase == .active { await PhoneDrafts.shared.resume(model: model) } }
+        .task(id: phase) {
+            if phase == .active {
+                await openRecording()
+                await PhoneDrafts.shared.resume(model: model)
+            }
+        }
+        .task(id: RecordingNavigation.shared.recordingID) { await openRecording() }
+    }
+
+    private func openRecording() async {
+        guard phase == .active else { return }
+        guard let destination = await RecordingNavigation.shared.destination(model: model) else { return }
+        showSettings = false
+        showConnect = false
+        switch destination {
+        case .live: showRecord = true
+        case .saved(let id): path = [.meeting(id)]
+        }
     }
 
     private var list: some View {
         let _ = model.revision
         let folders = model.store.folders()
-        let shownFolder = folders.contains { $0.id == folder } ? folder : nil
-        let meetings = model.store.meetings(folder: shownFolder)
-        let filed = shownFolder == nil ? folderMap(folders) : [:]
+        let hasTrash = model.store.hasTrashedMeetings
+        let shown: MeetingFilter = switch filter {
+        case .trash where !hasTrash: .all
+        case .folder(let id) where !folders.contains(where: { $0.id == id }): .all
+        default: filter
+        }
+        let meetings = model.store.meetings(folder: shown.folderID, trashed: shown == .trash)
+        let filed = shown == .all ? folderMap(folders) : [:]
         let alone = !model.engine.status.isPaired
         let recordings = Dictionary(model.store.localRecordings().map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         return ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                if !folders.isEmpty {
-                    FolderFilter(folders: folders, selected: shownFolder) { picked in
-                        withAnimation(.easeOut(duration: 0.18)) { folder = picked }
+                if !folders.isEmpty || hasTrash {
+                    FolderFilter(folders: folders, hasTrash: hasTrash, selected: shown) { picked in
+                        withAnimation(.easeOut(duration: 0.18)) { filter = picked }
                     }
                     .padding(.top, 8)
                 }
                 if meetings.isEmpty {
-                    EmptyMeetings(inFolder: shownFolder != nil, alone: alone).padding(.top, 72)
+                    EmptyMeetings(inFolder: shown.folderID != nil, alone: alone).padding(.top, 72)
                 } else {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(days(meetings), id: \.label) { day in
@@ -88,6 +123,7 @@ struct HomeView: View {
             }
             .padding(.horizontal, 20)
         }
+        .onChange(of: shown) { _, value in filter = value }
         .scrollIndicators(.hidden)
         .background(Theme.bg)
         .refreshable { await model.engine.syncNow() }
@@ -156,6 +192,12 @@ struct HomeView: View {
             Label(S.record, systemImage: "mic.fill")
         }
         .buttonStyle(PrimaryButtonStyle())
+        .background {
+            RecordRevealAnchor(available: path.isEmpty && !showSettings && !showConnect && !showRecord) {
+                recordFocused = true
+            }
+        }
+        .accessibilityFocused($recordFocused)
         .padding(.horizontal, 20)
         .accessibilityIdentifier("record")
         .padding(.bottom, 12)
@@ -176,6 +218,15 @@ struct HomeView: View {
         return out
     }
 
+    private func didTrash(_ id: String) {
+        if model.waitsToSync(id) { trashNotice = (UUID(), S.changeQueued) }
+        if let undoManager {
+            model.registerTrashUndo(id, with: undoManager) { [notice = $trashNotice] text in
+                notice.wrappedValue = (UUID(), text)
+            }
+        }
+    }
+
     private func applyLaunch() {
         #if DEBUG
         let d = UserDefaults.standard
@@ -187,7 +238,7 @@ struct HomeView: View {
         if d.bool(forKey: "openSettings") { showSettings = true }
         if d.bool(forKey: "openConnect") { showConnect = true }
         if d.bool(forKey: "openRecord") { showRecord = true }
-        if let f = d.string(forKey: "openFolder") { folder = f }
+        if let f = d.string(forKey: "openFolder") { filter = .folder(f) }
         #endif
     }
 }
@@ -209,17 +260,27 @@ struct IconButton: View {
     }
 }
 
-/// All meetings, or one folder's.
-struct FolderFilter: View {
+private enum MeetingFilter: Equatable {
+    case all, folder(String), trash
+
+    var folderID: String? {
+        if case .folder(let id) = self { return id }
+        return nil
+    }
+}
+
+private struct FolderFilter: View {
     let folders: [Folder]
-    let selected: String?
-    let pick: (String?) -> Void
+    let hasTrash: Bool
+    let selected: MeetingFilter
+    let pick: (MeetingFilter) -> Void
 
     var body: some View {
         ScrollView(.horizontal) {
             HStack(spacing: 8) {
-                chip(S.allMeetings, id: nil)
-                ForEach(folders) { chip($0.name, id: $0.id) }
+                chip(S.allMeetings, id: .all)
+                ForEach(folders) { chip($0.name, id: .folder($0.id)) }
+                if hasTrash { chip(S.trash, id: .trash) }
             }
             .padding(.horizontal, 20)
         }
@@ -227,7 +288,7 @@ struct FolderFilter: View {
         .padding(.horizontal, -20)
     }
 
-    private func chip(_ name: String, id: String?) -> some View {
+    private func chip(_ name: String, id: MeetingFilter) -> some View {
         let on = selected == id
         return Button { pick(id) } label: {
             Text(name)
@@ -271,5 +332,53 @@ struct EmptyMeetings: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.horizontal, 24)
+    }
+}
+
+/// Measures only the styled capsule, before HomeView adds its outer padding.
+private struct RecordRevealAnchor: UIViewRepresentable {
+    let available: Bool
+    let focus: () -> Void
+    func makeUIView(context: Context) -> RecordRevealTarget {
+        let view = RecordRevealTarget()
+        view.isUserInteractionEnabled = false
+        view.isAccessibilityElement = false
+        return view
+    }
+    func updateUIView(_ view: RecordRevealTarget, context: Context) {
+        view.available = available
+        view.focus = focus
+    }
+}
+
+final class RecordRevealTarget: UIView {
+    var available = false
+    var focus: () -> Void = {}
+
+    static func find(in overlay: UIWindow) -> RecordRevealTarget? {
+        func find(_ view: UIView) -> RecordRevealTarget? {
+            if let target = view as? RecordRevealTarget, target.frame(in: overlay) != nil { return target }
+            for child in view.subviews { if let target = find(child) { return target } }
+            return nil
+        }
+        for window in overlay.windowScene?.windows ?? [] where window !== overlay && window.windowLevel == .normal && !window.isHidden {
+            window.layoutIfNeeded()
+            if let target = find(window) { return target }
+        }
+        return nil
+    }
+
+    func frame(in overlay: UIWindow) -> CGRect? {
+        guard available, let window, window.windowScene === overlay.windowScene,
+              window.rootViewController?.presentedViewController == nil else { return nil }
+        var ancestor: UIView? = self
+        while let view = ancestor {
+            if view.isHidden || view.alpha <= 0.01 { return nil }
+            ancestor = view.superview
+        }
+        let frame = convert(bounds, to: overlay)
+        guard frame.width > 0, frame.height > 0, !frame.isInfinite, !frame.isNull,
+              overlay.bounds.contains(frame) else { return nil }
+        return frame
     }
 }

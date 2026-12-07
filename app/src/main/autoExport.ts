@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { closeSync, openSync, readFileSync, readSync, renameSync, writeFileSync } from 'node:fs'
-import { rename, rm, stat, writeFile } from 'node:fs/promises'
-import { basename, join } from 'node:path'
+import { closeSync, constants, openSync, readFileSync, readSync, renameSync, writeFileSync } from 'node:fs'
+import { copyFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { basename, dirname, extname, join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { toMarkdownFile } from '../shared/exportNotes'
 import { t } from '../shared/i18n'
@@ -11,6 +11,7 @@ import type { Meeting, Notes, Segment, Store } from './store'
  * A copy of each meeting in a folder the person picked (Obsidian, Dropbox, Google Drive): one Markdown file per meeting,
  * written again when it changes. One way only, so the database never sits in a synced folder. Changes are read from the
  * phone's change log (store.ts), so every write path counts. Files are never deleted: they are the person's copy.
+ * When asked for, each side of the meeting's recording goes next to its file, as it was recorded, and is linked from it.
  */
 
 const pad = (n: number) => String(n).padStart(2, '0')
@@ -43,15 +44,50 @@ export function pickName(stem: string, id: string, taken: Set<string>, onDisk: (
   }
 }
 
-/** the meeting id a file of ours carries in its front matter */
+/** the meeting id a file of ours carries in its front matter, wherever in it the person put it */
 export function idInFile(head: string): string | null {
-  return /^---\r?\nyogurt-id: ([\w-]+)\r?\n/.exec(head)?.[1] ?? null
+  const front = frontMatter(head)
+  return front ? /^yogurt-id: *([\w-]+) *$/m.exec(front)?.[1] ?? null : null
+}
+
+/** the lines of a file's front matter, or undefined when it has none or the one it has never closes */
+function frontMatter(text: string): string | undefined {
+  return /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text)?.[1]
+}
+
+/** The generated text, keeping the properties the person added to the file of ours it replaces */
+export function keepFrontMatter(previous: string, generated: string): string {
+  const old = frontMatter(previous)
+  const fresh = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)([\s\S]*)$/.exec(generated)
+  if (old === undefined || !fresh || !/^yogurt-id:/m.test(old)) return generated
+  const kept = old.split(/\r?\n/).filter((line) => !/^yogurt-id:/.test(line))
+  return ['---', fresh[1], ...kept, '---', fresh[2]].join('\n')
+}
+
+const TRACKS = ['me', 'them'] as const
+type Track = (typeof TRACKS)[number]
+/** the names of a meeting's recordings in the folder, by side */
+export type AudioCopies = Partial<Record<Track, string>>
+
+/** "<the note's name> - me.m4a": next to its note in any file list, in the kind of file it was recorded as */
+export function audioName(noteName: string, track: Track, source: string): string {
+  return `${noteName.slice(0, -'.md'.length)} - ${track}${extname(source)}`
+}
+
+/**
+ * "Recording: You · Them", each a standard Markdown link to the file beside the note: Obsidian plays those like its
+ * own [[links]], and every other Markdown app follows them too. Encoded whole, so no title can end the link early.
+ */
+export function recordingLine(audio: AudioCopies): string {
+  const href = (name: string) => encodeURIComponent(name).replace(/[()]/g, (c) => (c === '(' ? '%28' : '%29'))
+  const links = TRACKS.flatMap((track) => (audio[track] ? [`[${track === 'me' ? t('You') : t('Them')}](${href(audio[track])})`] : []))
+  return links.length ? `${t('Recording')}: ${links.join(' · ')}` : ''
 }
 
 /** Export Markdown's file, with the meeting's id up front (Obsidian shows it as a property) and the person's own notes under the summary */
-export function exportMarkdown(m: Meeting, notes: Notes, segments: Segment[], credit: boolean): string {
+export function exportMarkdown(m: Meeting, notes: Notes, segments: Segment[], credit: boolean, audio: AudioCopies = {}): string {
   const summary = notes.enhanced != null
-  const body = toMarkdownFile(m, summary ? notes.enhanced! : notes.mine, segments, credit, summary ? notes.mine : '')
+  const body = toMarkdownFile(m, summary ? notes.enhanced! : notes.mine, segments, credit, summary ? notes.mine : '', recordingLine(audio))
   return `---\nyogurt-id: ${m.id}\n---\n\n${body}`
 }
 
@@ -71,7 +107,7 @@ export class Debounce {
   }
 }
 
-type Entry = { name: string; stem: string; hash: string }
+type Entry = { name: string; stem: string; hash: string; audio?: AudioCopies }
 type Index = { folder?: string; cursor: number; files: Record<string, Entry> }
 export type AutoExportStatus = { failed: boolean }
 
@@ -86,6 +122,8 @@ export function createAutoExporter(d: {
   credit: () => boolean
   /** its notes are being written: wait for them */
   busy: (id: string) => boolean
+  /** the meeting's finished recordings; none while recordings are not asked for */
+  audio: (id: string) => Promise<Array<{ track: Track; path: string }>>
   now?: () => number
   quietMs?: number
   maxWaitMs?: number
@@ -127,9 +165,52 @@ export function createAutoExporter(d: {
     let fd: number
     try { fd = openSync(join(folder, name), 'r') } catch (e) { return (e as NodeJS.ErrnoException).code === 'ENOENT' ? undefined : null }
     try {
-      const buf = Buffer.alloc(200)
-      return idInFile(buf.subarray(0, readSync(fd, buf, 0, 200, 0)).toString('utf8'))
+      const buf = Buffer.alloc(2048) // the front matter, with the person's own properties in it
+      return idInFile(buf.subarray(0, readSync(fd, buf, 0, 2048, 0)).toString('utf8'))
     } catch { return null } finally { closeSync(fd) }
+  }
+
+  /** a whole file or none: a syncing app never sees half of one */
+  async function whole(file: string, put: (tmp: string) => Promise<void>) {
+    const tmp = join(dirname(file), `.${randomUUID()}.yogurt-tmp`)
+    try {
+      await put(tmp)
+      await rename(tmp, file)
+    } catch (e) { await rm(tmp, { force: true }).catch(() => {}); throw e }
+  }
+
+  /**
+   * Each side's recording beside the note, copied again only when its size changed (a resumed meeting). A copy stays,
+   * with its link, after its recording is deleted in Yogurt. A file of that name that isn't ours is left alone,
+   * unless it is the same size: then it is ours from before the index was lost.
+   */
+  async function copyAudio(dir: string, id: string, noteName: string, was: AudioCopies = {}): Promise<AudioCopies> {
+    const sources = await d.audio(id)
+    const out: AudioCopies = {}
+    const size = (file: string) => stat(file).then((s) => s.size, () => undefined)
+    for (const track of TRACKS) {
+      const source = sources.find((s) => s.track === track)?.path
+      const had = was[track]
+      const bytes = source && await size(source)
+      if (!source || bytes === undefined) {
+        if (had && (await size(join(dir, had))) !== undefined) out[track] = had
+        continue
+      }
+      const name = audioName(noteName, track, source), file = join(dir, name)
+      let there = await size(file)
+      let ours = had === name
+      // a new title: the copy moves with its note
+      if (had && !ours && there === undefined) {
+        ours = await rename(join(dir, had), file).then(() => true, () => false)
+        there = await size(file)
+      }
+      if (there !== bytes) {
+        if (there !== undefined && !ours) continue
+        await whole(file, (tmp) => copyFile(source, tmp, constants.COPYFILE_FICLONE))
+      }
+      out[track] = name
+    }
+    return out
   }
 
   /** false: not ready yet (or gone); throws when the folder can't be written */
@@ -139,8 +220,6 @@ export function createAutoExporter(d: {
     if (m.state === 'recording' || d.busy(id)) { waiting.add(id); return false }
     waiting.delete(id)
     if (!(await stat(folder)).isDirectory()) throw new Error('not a folder')
-    const text = exportMarkdown(m, d.store.notes(id), d.store.segments(id), d.credit())
-    const hash = createHash('sha256').update(text).digest('hex')
     const stem = exportStem(m.title, m.startedAt)
     const was = index.files[id]
     // the same title keeps its name (and its " (2)"), unless someone else's file has taken that name since
@@ -152,16 +231,18 @@ export function createAutoExporter(d: {
     }
     if (basename(name) !== name) throw new Error('bad name')
     const file = join(folder, name)
+    const audio = await copyAudio(folder, id, name, was?.audio)
+    // the file of ours that is about to be replaced, so the properties the person added to it survive
+    const before = was && owner(folder, was.name) === id ? readFileSync(join(folder, was.name), 'utf8') : ''
+    const text = exportMarkdown(m, d.store.notes(id), d.store.segments(id), d.credit(), audio)
+    const hash = createHash('sha256').update(text).digest('hex')
+    // the person's own properties are left out of the hash, so editing them never writes the file again
     if (was?.name === name && was.hash === hash && owner(folder, name) === id) return true
     // a new title: move the old file, so links and sync history follow it
     if (was && was.name !== name && owner(folder, was.name) === id) await rename(join(folder, was.name), file).catch(() => {})
-    // a whole file or none: a syncing app never sees half of one
-    const tmp = join(folder, `.${randomUUID()}.yogurt-tmp`)
-    try {
-      await writeFile(tmp, text, 'utf8')
-      await rename(tmp, file)
-    } catch (e) { await rm(tmp, { force: true }).catch(() => {}); throw e }
-    index.files[id] = { name, stem, hash }
+    const kept = before ? keepFrontMatter(before, text) : text
+    await whole(file, (tmp) => writeFile(tmp, kept, 'utf8'))
+    index.files[id] = { name, stem, hash, audio }
     save()
     return true
   }

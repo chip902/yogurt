@@ -9,18 +9,16 @@ private let log = Logger(subsystem: "so.yogurt.ios", category: "recording")
 
 /// Where recordings made on this iPhone are kept until the computer has them.
 enum RecordingsFolder {
-    static var url: URL { URL.applicationSupportDirectory.appending(path: "Yogurt/Recordings", directoryHint: .isDirectory) }
+    static func url(in library: URL) -> URL { library.appending(path: "Recordings", directoryHint: .isDirectory) }
 
     /// Created readable while the phone is locked, as long as a file was opened before: a meeting goes on in a pocket.
-    static func make() throws -> URL {
-        let url = url
+    static func make(in library: URL) throws -> URL {
+        let url = url(in: library)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true,
                                                 attributes: [.protectionKey: FileProtectionType.completeUnlessOpen])
         try? FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUnlessOpen], ofItemAtPath: url.path)
         return url
     }
-
-    static func progressURL(_ id: String) -> URL { url.appending(path: "\(id).json") }
 }
 
 /// One meeting being recorded: the audio, the live transcript, My notes typed meanwhile, and Stop, which saves it as a
@@ -32,6 +30,8 @@ final class RecordingController {
     var myNotes = "" { didSet { if myNotes != oldValue { scheduleSave() } } }
     /// a sentence about the live transcript (downloading the language, turned off) or space running low
     private(set) var transcriptNotice: String?
+    private(set) var savedMeetingID: String?
+    var movedToTrash: Bool { trashedAt != nil }
     let id = UUID().uuidString.lowercased()
     private(set) var startedAt = Date()
     private(set) var spokenSelection = Spoken.picked ?? ""
@@ -42,8 +42,12 @@ final class RecordingController {
     @ObservationIgnored private var transcription: Task<Void, Never>?
     @ObservationIgnored private var recognitionPass = 0
     @ObservationIgnored private var folder: URL?
+    @ObservationIgnored private var trashedAt: Date?
+    @ObservationIgnored private var finishedDurationMs: Int?
     @ObservationIgnored private var saving: Task<Void, Never>?
     @ObservationIgnored private var ticker: Task<Void, Never>?
+    @ObservationIgnored private var activityHeartbeat: Task<Void, Never>?
+    @ObservationIgnored private var activityRefreshPending = false
     @ObservationIgnored private var resuming: Task<Void, Never>?
     @ObservationIgnored private weak var model: AppModel?
     #if DEBUG
@@ -52,6 +56,19 @@ final class RecordingController {
 
     /// the recording in progress, so a recovery at launch never takes it
     static private(set) var liveId: String?
+
+    static var active: RecordingController? {
+        guard let recording = AppModel.current?.recording,
+              recording.state.isLive || recording.state.phase == .starting || recording.state.phase == .stopping else { return nil }
+        return recording
+    }
+
+    static func acquire(model: AppModel) -> RecordingController {
+        if let active { return active }
+        let recording = RecordingController()
+        model.recording = recording
+        return recording
+    }
     /// below this the recording doesn't start; below `lowSpace` it warns (64 kbps is about 30 MB an hour)
     private static let noSpace: Int64 = 50_000_000
     private static let lowSpace: Int64 = 200_000_000
@@ -72,18 +89,13 @@ final class RecordingController {
         self.model = model
         if AVAudioApplication.shared.recordPermission == .undetermined { _ = await AVAudioApplication.requestRecordPermission() }
         guard AVAudioApplication.shared.recordPermission == .granted else { state.fail(S.micOff); return }
-        // asked before the recording starts, so the prompt never sits over a meeting being recorded: it's how Yogurt
-        // says so if a call pauses the recording while the phone is in a pocket
-        let center = UNUserNotificationCenter.current()
-        if await center.notificationSettings().authorizationStatus == .notDetermined {
-            _ = try? await center.requestAuthorization(options: [.alert, .sound])
-        }
-        let notificationsOff = await center.notificationSettings().authorizationStatus == .denied
+        // Never asks for notifications here: Record starts a meeting, and nothing stands between the tap and the recording.
+        let notificationsOff = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus == .denied
         let space = freeSpace()
         if let space, space < Self.noSpace { state.fail(S.recordingNoSpace); return }
         if let space, space < Self.lowSpace { transcriptNotice = S.recordingLowSpace } else if notificationsOff { transcriptNotice = S.notificationsOff }
         do {
-            let folder = try RecordingsFolder.make()
+            let folder = try RecordingsFolder.make(in: model.storeFolder)
             self.folder = folder
             recorder.events = Recorder.Events(
                 interrupted: { [weak self] began in self?.interrupted(began) },
@@ -108,6 +120,18 @@ final class RecordingController {
             }
         }
         startTranscription()
+        // Capture and journal are already running; a denied activity must never delay or stop audio.
+        do { try await RecordingActivity.shared.begin(id, state: activityState()) }
+        catch { log.notice("Live Activity unavailable: \(String(describing: error), privacy: .public)") }
+        guard state.isLive else { await RecordingActivity.shared.end(id); return }
+        await refreshActivity()
+        activityHeartbeat = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                guard let self, !Task.isCancelled, self.state.isLive else { return }
+                await self.refreshActivity()
+            }
+        }
     }
 
     func changeLanguage(to selection: String) {
@@ -133,6 +157,7 @@ final class RecordingController {
             result: { [weak self] text, start, end, final in
                 guard let self, recognitionPass == pass else { return }
                 transcript.update(text, startMs: start, endMs: end, isFinal: final)
+                refreshActivitySoon()
             },
             notice: { [weak self] message in
                 guard let self, recognitionPass == pass else { return }
@@ -143,8 +168,10 @@ final class RecordingController {
 
     func pause() {
         guard state.pause(.byYou, at: Date()) else { return }
-        recorder.pause()
+        recorder.pause(keepingMicrophone: true)
+        relay.pause()
         saveProgress()
+        Task { await refreshActivity() }
     }
 
     func resume() {
@@ -156,6 +183,7 @@ final class RecordingController {
             log.error("resume failed: \(String(describing: error), privacy: .public)")
             _ = state.pause(.interrupted, at: Date())
         }
+        Task { await refreshActivity() }
     }
 
     /// Yogurt is on screen again (opened from the notification, or unlocked): a recording a call paused picks up.
@@ -168,7 +196,9 @@ final class RecordingController {
         if began {
             guard state.pause(.interrupted, at: Date()) else { return }
             recorder.pause()
+            relay.pause()
             saveProgress()
+            Task { await refreshActivity() }
             if UIApplication.shared.applicationState != .active { postPausedNotification() }
         } else if state.interruptionEnded(at: Date()) {
             // the microphone can take a moment to be free again after a call
@@ -177,12 +207,13 @@ final class RecordingController {
                 for delay in [0.0, 0.5, 1.5, 3] {
                     if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
                     guard let self, !Task.isCancelled, self.state.phase == .recording else { return }
-                    do { try self.recorder.resume(); self.clearPausedNotification(); return } catch {
+                    do { try self.recorder.resume(); self.clearPausedNotification(); await self.refreshActivity(); return } catch {
                         log.error("resume after a call failed: \(String(describing: error), privacy: .public)")
                     }
                 }
                 guard let self, self.state.phase == .recording else { return }
                 _ = self.state.pause(.interrupted, at: Date())
+                await self.refreshActivity()
                 if UIApplication.shared.applicationState != .active { self.postPausedNotification() }
             }
         }
@@ -190,9 +221,16 @@ final class RecordingController {
 
     /// Saves it as a meeting and starts its notes. Returns the meeting's id, or nil if it couldn't be saved (it is then
     /// found again at the next launch).
-    func stop(model: AppModel) async -> String? {
-        guard state.stop(at: Date()) else { return nil }
-        return await finish(model: model)
+    func stop(model: AppModel, moveToTrash: Bool = false) async -> String? {
+        let now = Date()
+        guard state.stop(at: now) else { return nil }
+        if moveToTrash {
+            trashedAt = now
+            saveProgress()
+        }
+        let saved = await finish(model: model)
+        savedMeetingID = saved
+        return saved
     }
 
     /// The audio couldn't be written any more (the disk is full, the audio system restarted): what was saved is
@@ -203,48 +241,67 @@ final class RecordingController {
     }
 
     private func finish(model: AppModel) async -> String? {
+        activityHeartbeat?.cancel()
         ticker?.cancel(); saving?.cancel(); resuming?.cancel()
         clearPausedNotification()
+        async let activityEnded: Void = RecordingActivity.shared.end(id)
         let durationMs = await recorder.stop()
+        await activityEnded
+        finishedDurationMs = durationMs
+        if trashedAt != nil { saveProgress() }
         transcription?.cancel()
         if let t = relay.current { await waitAtMost(seconds: 6) { await t.finish() } }
         let progress = currentProgress()
         writeProgress(progress)
-        guard let folder else { return nil }
-        let rec = progress.recording(in: folder, title: title, durationMs: durationMs > 0 ? durationMs : nil)
         // a recording isn't live once Stop is pressed: if saving fails, the next visit to Home finds it again
         Self.liveId = nil
+        guard let folder else { return nil }
         do {
-            try model.store.saveLocalRecording(rec)
+            try progress.finish(in: folder, title: title, durationMs: durationMs, store: model.store)
         } catch {
             log.error("saving the recording failed: \(String(describing: error), privacy: .public)")
             state.fail(S.recordingSaveFailed)
             return nil
         }
-        try? FileManager.default.removeItem(at: RecordingsFolder.progressURL(id))
         _ = state.finished()
         model.edited()
         // first, so the upload waits for the draft notes and title; paired, it goes to the computer now if they're
         // connected, else the next time they are
-        PhoneDrafts.shared.write(rec.id, model: model)
+        PhoneDrafts.shared.write(id, model: model)
         Task { await model.engine.syncNow() }
-        return rec.id
+        return id
     }
 
-    /// Stops and throws the recording away: its audio, transcript and notes.
-    func discard() async {
-        guard state.stop(at: Date()) else { return }
-        ticker?.cancel(); saving?.cancel(); resuming?.cancel()
-        clearPausedNotification()
-        _ = await recorder.stop()
-        transcription?.cancel()
-        if let t = relay.current { await waitAtMost(seconds: 1) { await t.finish() } }
-        Self.liveId = nil
-        if let folder {
-            try? FileManager.default.removeItem(at: folder.appending(path: "\(id).m4a"))
-            try? FileManager.default.removeItem(at: RecordingsFolder.progressURL(id))
+    func stopFromIntent() async {
+        guard let model else { return }
+        _ = await stop(model: model)
+    }
+
+    /// New words reach the Lock Screen within a second, and at most once a second.
+    private func refreshActivitySoon() {
+        guard !activityRefreshPending else { return }
+        activityRefreshPending = true
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard let self else { return }
+            activityRefreshPending = false
+            await refreshActivity()
         }
-        _ = state.finished()
+    }
+
+    func refreshActivity() async {
+        guard state.isLive else { return }
+        await RecordingActivity.shared.refresh(id, state: activityState())
+    }
+
+    private func activityState() -> RecordingActivityState {
+        let lines = transcript.bubbles().suffix(3).map {
+            RecordingActivityLine(id: $0.id, text: [$0.text, $0.liveText].filter { !$0.isEmpty }.joined(separator: " "))
+        }
+        return RecordingActivityState(elapsed: state.elapsed(at: .now), paused: state.isPaused,
+                                      transcript: lines.last?.text ?? "",
+                                      showsTranscript: RecordingActivityState.showsTranscript(in: .standard),
+                                      lines: lines)
     }
 
     private func freeSpace() -> Int64? {
@@ -267,14 +324,31 @@ final class RecordingController {
     }
 
     #if DEBUG
+    func trashPreview(model: AppModel) -> Bool {
+        if model.store !== model.samples.store { model.preview.show(.connected(PreviewSyncEngine.computerName, syncing: nil)) }
+        var rec = currentProgress().recording(in: .temporaryDirectory, title: title, durationMs: 754_000)
+        rec.audioURL = PreviewTone.url
+        do {
+            try model.samples.store.finishRecording(rec, trashedAt: .now, hasAudio: true)
+            model.edited()
+            Task { await model.preview.syncNow() }
+            return true
+        } catch {
+            state.fail(S.recordingSaveFailed)
+            return false
+        }
+    }
+
     func startPreview() {
         _ = state.begin()
         startedAt = Date().addingTimeInterval(-754)
         _ = state.started(at: startedAt)
+        transcript = .roomPreview
         previewLevel = 0.55
     }
-    func previewLine(_ text: String, at ms: Int) { transcript.update(text, startMs: ms, endMs: ms + 5000, isFinal: true) }
-    func previewVolatile(_ text: String) { transcript.update(text, startMs: 0, endMs: 0, isFinal: false) }
+    func previewTranscript(_ text: String, startMs: Int = 56_000, endMs: Int = 59_000, isFinal: Bool = false) {
+        transcript.update(text, startMs: startMs, endMs: endMs, isFinal: isFinal)
+    }
     #endif
 
     // MARK: - Kept as it goes
@@ -290,6 +364,8 @@ final class RecordingController {
 
     private func currentProgress() -> RecordingInProgress {
         var p = RecordingInProgress(id: id, startedAt: startedAt, audioFile: "\(id).m4a")
+        p.finishedDurationMs = finishedDurationMs
+        p.trashedAt = trashedAt
         p.myNotes = myNotes
         p.lines = transcript.settled
         p.language = language.identifier(.bcp47)
@@ -302,8 +378,9 @@ final class RecordingController {
     }
 
     private func writeProgress(_ p: RecordingInProgress) {
+        guard let folder else { return }
         do {
-            try JSONEncoder().encode(p).write(to: RecordingsFolder.progressURL(id), options: [.atomic, .completeFileProtectionUnlessOpen])
+            try JSONEncoder().encode(p).write(to: folder.appending(path: "\(id).json"), options: [.atomic, .completeFileProtectionUnlessOpen])
         } catch {
             log.error("keeping the recording's progress failed: \(String(describing: error), privacy: .public)")
         }
@@ -383,24 +460,25 @@ final class PhoneDrafts {
     }
 
     private func recover(model: AppModel) async {
-        let folder = RecordingsFolder.url
+        let folder = RecordingsFolder.url(in: model.storeFolder)
         let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
         for file in files where file.pathExtension == "json" {
             guard let data = try? Data(contentsOf: file), let p = try? JSONDecoder().decode(RecordingInProgress.self, from: data),
                   p.id != RecordingController.liveId else { continue }
             let audio = folder.appending(path: p.audioFile)
-            let seconds = try? await AVURLAsset(url: audio).load(.duration).seconds
-            let ms = seconds.flatMap { $0.isFinite && $0 > 0 ? Int($0 * 1000) : nil }
-            // killed in its first seconds: no audio could be read and nothing was heard, so there's nothing to keep
-            if ms == nil && p.lines.isEmpty && p.myNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            var ms = p.finishedDurationMs
+            if ms == nil, let seconds = try? await AVURLAsset(url: audio).load(.duration).seconds,
+               seconds.isFinite, seconds >= 0 { ms = Int(seconds * 1000) }
+            // A decoder failure alone is not evidence that a fragment contains no audio.
+            if ms == nil, !FileManager.default.fileExists(atPath: audio.path) || (try? audio.resourceValues(forKeys: [.fileSizeKey]).fileSize) == 0 { ms = 0 }
+            if ms == 0, p.trashedAt == nil, model.store.meeting(p.id) == nil,
+               p.lines.isEmpty, p.myNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 try? FileManager.default.removeItem(at: audio)
                 try? FileManager.default.removeItem(at: file)
                 continue
             }
-            let rec = p.recording(in: folder, title: S.meetingAt(Format.time(p.startedAt)), durationMs: ms)
             do {
-                try model.store.saveLocalRecording(rec)
-                try? FileManager.default.removeItem(at: file)
+                try p.finish(in: folder, title: S.meetingAt(Format.time(p.startedAt)), durationMs: ms, store: model.store)
                 log.notice("recovered recording \(p.id, privacy: .public)")
                 model.edited()
             } catch {
@@ -412,9 +490,10 @@ final class PhoneDrafts {
     /// The line under a phone recording's title on Home, until the computer's notes replace the draft.
     func homeDetail(for meeting: Meeting, recordings: [String: LocalRecording], model: AppModel) -> String? {
         guard let rec = recordings[meeting.id], model.store.notes(meeting.id)?.summarySource == .phoneDraft else { return nil }
-        if writing.contains(meeting.id) { return "\(S.recordedHere) · \(S.writingNotes)" }
-        if model.engine.status != .notPaired && rec.uploadedAt == nil { return "\(S.recordedHere) · \(S.waitingForComputer)" }
-        return S.recordedHere
+        let source = rec.source == .watch ? S.recordedOnWatch : S.recordedHere
+        if writing.contains(meeting.id) { return "\(source) · \(S.writingNotes)" }
+        if model.engine.status != .notPaired && rec.uploadedAt == nil && !model.store.audioDeleted(meeting.id) { return "\(source) · \(S.waitingForComputer)" }
+        return source
     }
 }
 

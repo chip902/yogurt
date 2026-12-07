@@ -38,12 +38,14 @@ JS
   set -- --config "$LOCAL_DIR/config.json"
 fi
 rm -rf dist
+node scripts/notification-native.mjs
 sh scripts/native.sh
 npx electron-vite build
 EXTRA=""
 # Electron's own defaults, fuse by fuse (the config file sets them; -c can't remove a setting)
 [ "${YOGURT_FUSES:-1}" = 0 ] && EXTRA="-c.electronFuses.runAsNode=true -c.electronFuses.enableNodeOptionsEnvironmentVariable=true -c.electronFuses.enableNodeCliInspectArguments=true -c.electronFuses.onlyLoadAppFromAsar=false -c.electronFuses.enableEmbeddedAsarIntegrityValidation=false"
 CSC_NAME="$ID" npx electron-builder --mac --publish never "$@" $EXTRA
+node scripts/mac-uuid.cjs "$APP"
 # the app holds only the built code: a source folder inside means the build settings weren't applied
 node scripts/asar-check.mjs "$APP/Contents/Resources/app.asar"
 # the packaged notes engine starts and loads its dependencies (a local build is checked on release CI instead)

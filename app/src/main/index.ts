@@ -1,3 +1,9 @@
+import { watchDisplayNotch } from './displayNotch'
+import type { DisplayNotch } from '../shared/widgetMorph'
+import { createPreCall, preCallIneligible } from './preCall'
+import { createPreCallLog } from './preCallLog'
+import { createPreCallPresence } from './preCallPresence'
+import { createModelStorage, modelsInUse } from './models'
 import { importPhoneRecording } from './companion/phoneImport'
 import { loadWindowState, placeWindow, saveWindowState } from './windowState'
 import { trustSystemCertificates } from './systemCerts'
@@ -6,7 +12,7 @@ import { transcriptionBusy } from '../shared/transcription'
 import { hookAudioUploads } from './audioUploadIpc'
 import { uploadedAudio } from './audioUpload'
 import { hookRendererErrors } from './rendererErrors'
-import { matchSearchPeople, searchPersonKey } from '../shared/searchPeople'
+import { hookSearch } from './searchIpc'
 import { resolvePeople } from './people'
 import { createFolderSuggestions } from './folderSuggestions'
 import { speakerColor } from '../shared/speakerColors'
@@ -20,22 +26,23 @@ import { isAppRoute } from '../shared/routes'
 import { resumesNote } from '../shared/agendaNote'
 import { relaunchOptions, stripAppImageEnv } from './relaunch'
 import { capabilities, micListHelper, platformOf, supportedKinds } from '../shared/platform'
-import { app, BrowserWindow, dialog, ipcMain, nativeTheme, Notification, powerMonitor, protocol, safeStorage, screen, shell } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, nativeTheme, net, powerMonitor, protocol, safeStorage, screen, session, shell } from 'electron'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import { basename, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isFake, modelsFolder, userDataDir } from './paths'
 import { logToFile } from './log'
-import { includesRecordingCredit, loadSettings, localeOf, keepsRecording, recordingReminderOn, spokenSetting, stopsWhenCallEnds, updateSettings, visibilityOf, summaryLanguageSetting } from './settings'
+import { beginReminderOnboarding, meetingRemindersSetting, detectsMeetings, includesRecordingCredit, tellsSpeakersApart, loadSettings, localeOf, keepsRecording, recordingReminderOn, spokenSetting, stopsWhenCallEnds, updateSettings, migrateVisibility, visibilityOf, summaryLanguageSetting } from './settings'
 import { CALL_GONE_MS, micPids, useCallApps, watchEveryMs, type MicApp } from './detect'
 import { systemLocale } from './locale'
-import { language as uiLanguage, onLanguage, setLanguage, t } from '../shared/i18n'
+import { onLanguage, setLanguage, t } from '../shared/i18n'
 import bundledCatalog from '../../../catalog/catalog.json'
 import licenses from '../../../catalog/licenses.json'
 import { loadCatalog } from './catalog'
 import { readSysInfo, toHardware, type GpuProbe } from './hardware'
-import { realDeps } from './downloader'
+import { downloadDeps } from './downloader'
+import { proxyAwareFetch, proxySwitches } from './proxyFetch'
 import { wavOf } from './fakeCapture'
 import { askFakeNotifications, chatMeetings, fakeAccess, fakeDownloadDeps, fakeHardware, fakeHelper, fakeNow, installFakeHooks, manyMeetings, mediaCalls, waitForFakeAudioMetadata } from './fake'
 import { createPermissions } from './permissions'
@@ -47,7 +54,7 @@ import { trayWindowEnd } from './trayMenu'
 import { asrFor, SetupController } from './setup'
 import { fakeMeasure, fakeParakeetMeasure, fakeParakeetTry, measureParakeet, measureSpeed, speedClipPath, speedStore, stopTiming } from './asr/speedCheck'
 import { killStale, parakeetServerPath, vadModelPath, whisperServerPath } from './asr/server'
-import { asrKillSwitch, parakeetCovers } from './asr/parakeet'
+import { asrKillSwitch, needsWhisper } from './asr/parakeet'
 import { createRereads } from './asr/reread'
 import { openStore, type Store } from './store'
 import { calendars, eventIds, matchesEvent, setCalendarSelection, setCalendarOwnEmail, calendarStatus, createHelperRunner, helperPath, killAllHelpers, refreshCalendarStatus, requestCalendarAccess, runHelper, setCalendarLinkSource, systemCalendarStatus, setCalendarSupported, setHelper, upcoming, type CalEvent } from './calendar'
@@ -76,17 +83,28 @@ import { backendOrder, engineShim, SHIM, UtilityEngine } from './engine'
 import { createNotesModel } from './notes/model'
 import { FakeEngine } from './notes/fake'
 import { hookNotes } from './notes'
+import { hookVoices } from './voices'
+import { voiceModel } from './voices/model'
+import { hookPrecompute } from './voices/precompute'
+import { passedMeetings } from './voices/passed'
+import { embedProcess, voicesProcess } from './voices/process'
 import { hookReadAhead, readAheadAllowed } from './notes/readAhead'
 import { createQueue, isSmallMac, notesMemory } from './notes/queue'
 import type { ContextChip } from '../shared/askContext'
 import { Library } from './library/store'
 import { createEmbedder } from './library/embedder'
 import { createIndexer } from './library/indexer'
+import { betaOn } from '../shared/beta'
+import { agentEnabled } from './library/agent'
 import { hookConversations } from './library/conversations'
 import { hookShare } from './share'
 import { hookBackup } from './backupIpc'
 import { hookAutoExport } from './autoExportIpc'
 import { hookFolders } from './foldersIpc'
+import { granolaUsed } from './granola'
+import { hookGranola } from './granolaIpc'
+import { garbledPeople, meetingImporter } from './mcp/importMeeting'
+import type { McpApp } from './mcp/server'
 import { hookMcp } from './mcp'
 import { createQuietStart } from './quietStart'
 import { startArgs, startReason, type StartReason } from './startReason'
@@ -95,12 +113,13 @@ import { deleteRecording } from './deleteRecording'
 import { AUDIO_SCHEME, audioExts, createAudioHandler, playbackFile, trackFile, type AudioExt } from './audio'
 import { helperDecode, wavDecode } from './asr/backfill'
 import { finishQuit, hookUpdates, isPreviewBuild, updatesOn } from './updates'
+import { companionDeviceName } from './companion/deviceName'
 import { createCompanion, type Companion } from './companion'
 import { askSources } from './companion/handlers'
 import { hookCompanion } from './companion/ipc'
 import { companionWanted } from './companion/gate'
 import { copyFile, mkdir, rename } from 'node:fs/promises'
-import type { NoteSaveResult, StartResult } from '../shared/types'
+import type { RecordingIndicator, NoteSaveResult, StartResult } from '../shared/types'
 
 // the transcript's player streams each meeting's audio from here; seeking needs stream support (before ready)
 protocol.registerSchemesAsPrivileged([{ scheme: AUDIO_SCHEME, privileges: { standard: true, secure: true, stream: true } }])
@@ -111,6 +130,8 @@ if (process.platform === 'win32') app.setAppUserModelId('so.yogurt.app')
 app.setPath('userData', userDataDir())
 // before anything goes online: a company's own HTTPS certificate, installed in the system, is trusted too (#115)
 const systemCerts = trustSystemCertificates()
+// HTTPS_PROXY and the like, which the system's network reads by itself only on Linux (before ready; #199)
+if (!isFake()) for (const [name, value] of Object.entries(proxySwitches(process.env))) app.commandLine.appendSwitch(name, value)
 mkdirSync(userDataDir(), { recursive: true })
 logToFile(join(userDataDir(), 'logs', 'main.log'))
 hookRendererErrors()
@@ -128,7 +149,7 @@ const primary = !x11 && app.requestSingleInstanceLock()
 if (x11) { stripAppImageEnv(); app.relaunch(x11); app.exit(0) }
 else if (!primary) app.quit()
 let win: BrowserWindow | undefined
-/** the iPhone companion once it has started (Settings → Phone pairs and unpairs through it) */
+/** the iPhone companion once it has started (Settings → iPhone pairs and unpairs through it) */
 let companion: Companion | undefined
 let allowQuit = false
 let presentMain = (_foreground = false) => {}
@@ -158,7 +179,9 @@ function openExternally(url: string) {
 }
 
 let updateWidgetVisibility = () => {}
-let recordingPillChanged = (_on: boolean) => {}
+let detectionChanged = (_on: boolean) => {}
+let recordingIndicatorChanged = (_value: RecordingIndicator) => {}
+let displayNotch: DisplayNotch | null = null
 let sendWidgetTranscript = (_channel: string, _value: unknown) => {}
 function createWindow() {
   // the size and place it was left at (windowState.ts); test runs (fake mode) always start at the default, so one
@@ -215,6 +238,12 @@ function createWindow() {
   presentMain()
 }
 
+/** how every model file is fetched */
+const modelDownloads = () => downloadDeps(proxyAwareFetch({
+  // behind a system proxy (Clash, v2rayN, a company's) the downloads go through it, as the browser does (#199)
+  resolveProxy: (url) => session.defaultSession.resolveProxy(url),
+  systemFetch: (url, init) => net.fetch(url, init),
+}))
 /** First-run downloads: speech, speaker and notes models. Fake mode swaps in instant downloads and a fixed Mac. */
 /** Windows and Linux: what graphics the notes engine can use; null when it can't tell (or crashed checking: it then runs without them) */
 let probeGpu: () => Promise<GpuProbe | null> = async () => null
@@ -232,7 +261,7 @@ function createSetup(): SetupController {
     getHardware: isFake() ? () => fakeHardware(platform) : async () => toHardware(await readSysInfo(userDataDir()), process.platform === 'darwin' ? undefined : await probeGpu()),
     // the one in this build: new models come with app updates
     getCatalog: async () => loadCatalog({ bundled: bundledCatalog, licenses }),
-    download: isFake() ? fakeDownloadDeps({ stepMs: Number(process.env.YOGURT_FAKE_STEP_MS ?? 5), notesMs: Number(process.env.YOGURT_FAKE_NOTES_MODEL_MS ?? 0), notesFailOnce: process.env.YOGURT_FAKE_NOTES_MODEL_FAIL_ONCE === '1' }) : realDeps,
+    download: isFake() ? fakeDownloadDeps({ stepMs: Number(process.env.YOGURT_FAKE_STEP_MS ?? 5), notesMs: Number(process.env.YOGURT_FAKE_NOTES_MODEL_MS ?? 0), notesFailOnce: process.env.YOGURT_FAKE_NOTES_MODEL_FAIL_ONCE === '1' }) : modelDownloads(),
     ...(isFake() ? { sha256Override: 'FAKE' } : {}),
     // Windows and Linux: speech models timed on this computer (asr/speedCheck.ts); a Mac never is
     ...(platform === 'darwin' ? {} : { speed: { ...speedStore(speedFile()), measure: isFake() ? fakeMeasure() : (model: string, o?: { cpu?: boolean }) => measureSpeed(model, { binary: whisperServerPath(), vadModel: vadModelPath(), clip: speedClipPath() ?? '', cpu: o?.cpu, pidFile: timingPid() }) } }),
@@ -250,12 +279,12 @@ function createSetup(): SetupController {
 const parakeetOff = (): string | null => asrKillSwitch(process.env, loadSettings(join(userDataDir(), 'settings.json')))
   ?? (isFake() || existsSync(parakeetServerPath()) ? null : 'parakeet-server is not in this build')
 /**
- * The bigger whisper is wanted next to Parakeet: a meeting was in a language Parakeet doesn't cover, or Multi-language
- * is picked on a computer whose own language is one (so its first such meeting is already read well).
+ * The bigger whisper is wanted next to Parakeet: a meeting was in a language Parakeet doesn't cover, or the spoken
+ * language picked needs it (needsWhisper).
  */
 const wantsWhisper = (): boolean => {
   const s = loadSettings(join(userDataDir(), 'settings.json'))
-  return s.asrWhisperWanted === true || (spokenSetting(s) === 'multi' && !parakeetCovers(localeOf(s, systemLocale())))
+  return s.asrWhisperWanted === true || needsWhisper(spokenSetting(s), localeOf(s, systemLocale()))
 }
 /** the speech program being timed keeps its pid here: one left running when Yogurt quit mid-timing is ended at the next start */
 const timingPid = () => join(userDataDir(), 'speech-timing.pid')
@@ -277,9 +306,10 @@ onRecordingEvent((e) => { if (e.t === 'warn' && e.code === 'no-mic') micBlocked 
 
 /**
  * Microphone, call audio, calendar and Accessibility (names from calls) through the Mac helper.
- * Notifications remember a confirmed post for this bundle and signer, never authorization.
+ * Notifications read authorization in this app process, for the current bundle and signer.
  */
-const notificationPermission = createNotificationPermission(join(userDataDir(), 'settings.json'))
+const preCallLog = createPreCallLog()
+const notificationPermission = createNotificationPermission()
 const permissions = createPermissions({
   helper: (a) => runHelper(a),
   // Requested before is not proof that permission was granted.
@@ -376,14 +406,24 @@ let storeRef: Store | undefined
 let indexerRef: { schedule(): Promise<unknown> } | undefined
 
 /** Notice calls, offer to take notes, stop when the call ends (or ask, with that setting off). Starts nothing without a click. */
-function startDetection() {
+function startDetection(refreshCalendarLinks: () => void) {
   if (isFake()) setHelper(fakeHelper)
-  // On a Mac one mic watch runs for Yogurt's whole life: a new helper per reading wore out coreaudiod and powerd (#143)
-  const micWatch = process.platform === 'darwin' && !isFake()
-    ? createMicWatch({ start: spawnMicWatch(helperPath), poll: () => runHelper(['mic-apps']), recording: () => !!activeMeeting() })
-    : undefined
+  // Start the native watcher on the first authorized read, including after a quiet launch or re-enabling detection.
+  let micWatch: ReturnType<typeof createMicWatch> | undefined
+  const makeSignals = () => createSignals({ helper: runHelper, events: (from, to) => readCalendar(from, to, undefined, undefined, {
+    fullRange: true,
+    diagnostics: {
+      source: (source, access, count) => preCallLog(`calendar-${source}`, `access=${access} window=${count}`),
+      event: (event, source, excluded) => preCallLog(`calendar-${source}`, `gate=${excluded ?? preCallIneligible(event) ?? 'candidate'} link=${!!event.url} guests=${event.attendees.some(p => !event.ownEmail || p.email?.toLowerCase() !== event.ownEmail.toLowerCase())} me=${!!event.ownEmail} solo=${!!event.solo} declined=${!!event.declined}`, event.id),
+    },
+  }),
+    micApps: process.platform === 'darwin' && !isFake() ? () => {
+      micWatch ??= createMicWatch({ start: spawnMicWatch(helperPath), poll: () => runHelper(['mic-apps']), recording: () => !!activeMeeting() })
+      return micWatch.read()
+    } : undefined,
+  })
+  let signals = makeSignals()
   app.on('will-quit', () => micWatch?.stop())
-  const signals = createSignals({ helper: runHelper, micApps: micWatch?.read, events: readCalendar })
   refreshCalendarConsumers = () => signals.invalidateCalendar()
   let lastReading: { micApps: MicApp[]; runningApps?: string[] } | undefined
   // yogurt-system (Windows, Linux) reads no single process yet; the Mac helper does
@@ -391,8 +431,13 @@ function startDetection() {
   const now = isFake() ? fakeNow : Date.now
   let fakeSilence: number | undefined
   const watcher: Watcher = new Watcher({
-    read: async (at) => (lastReading = await signals.read(at)), now, active: activeMeeting, bindApp: bindMeetingApp,
-    offer: (p) => prompts.offer(p), askStop: (m) => prompts.askStop(m), hide: () => prompts.hide(),
+    read: async at => {
+      const current = signals
+      const reading = await current.read(at)
+      if (signals === current) { lastReading = reading; await preCall.tick(reading) }
+      return reading
+    }, now, active: activeMeeting, bindApp: bindMeetingApp,
+    offer: (p) => { if (!preCall.armed()) prompts.offer(p) }, askStop: (m) => prompts.askStop(m), hide: () => prompts.hide(),
     // the call ended: the same stop as the widget's Stop button, then say so
     autoStop: (m) => { widget.callEnded(m.id); stopMeeting(m.id, 'call-ended'); prompts.stopped(m) },
     silentMs: () => { if (isFake() && fakeSilence !== undefined) return fakeSilence; const m = activeMeeting(); return m ? liveSilentMs(m.id) : 0 },
@@ -415,11 +460,77 @@ function startDetection() {
     open: (id) => goTo(`/note/${id}`),
     os: process.platform,
   })
+  const presence = createPreCallPresence(!caps.callNames ? () => ({ stop() {} }) : isFake() ? fakeCallWatch : helperWatch(helperPath), now,
+    () => [loadSettings(join(userDataDir(), 'settings.json')).myName ?? '', macName()])
+  let suspended = false, locked = !isFake() && powerMonitor.getSystemIdleState(1) === 'locked'
+  const preCall = createPreCall({
+    now,
+    enabled: () => meetingRemindersSetting(loadSettings(join(userDataDir(), 'settings.json'))) === 'before-calendar',
+    ready: () => BACKGROUND ? 'background' : suspended ? 'suspended' : locked ? 'locked' : onboardingShowing() ? 'onboarding' : activeMeeting() ? 'recording' : true,
+    diagnose: (event, gate) => preCallLog('gate', `state=${gate}`, event.id),
+    read: () => signals.read(now()),
+    freshEvents: async () => {
+      refreshCalendarLinks(); signals.invalidateCalendar()
+      const unavailable: string[] = []
+      const events = await readCalendar(now() - 60 * 60_000, now() + 30 * 60_000, undefined, unavailable)
+      if (calendarStatus() !== 'granted' || unavailable.length) throw new Error('Calendar unavailable')
+      return events
+    },
+    available: event => eventIds(event).every(id => {
+      const m = storeRef?.meetingForEvent(id)
+      return !m || m.state === 'prepared' && m.trashedAt == null
+    }),
+    prepare: event => { const m = prepareMeeting(event); return m.state === 'prepared' && m.trashedAt == null ? m.id : null },
+    valid: (id, event) => { const m = storeRef?.meeting(id); return m?.state === 'prepared' && m.trashedAt == null && matchesEvent(event, m.eventId) && m.eventStartedAt === event.start },
+    open: id => { prompts.hide(); goTo(`/note/${id}`) },
+    unavailable: () => goTo(''),
+    join: async url => { if (!isFake() && /^https:\/\//.test(url)) await shell.openExternal(url) },
+    earlyStart: async () => caps.callNames && (await permissions.status()).accessibility === 'granted',
+    canRecord: async () => {
+      const status = await permissions.status()
+      return status.mic === 'granted' && status.systemAudio === 'granted'
+    },
+    start: (id, app) => {
+      if (activeMeeting()) return false
+      const m = startPreparedMeeting(id, app)
+      if (!m || m.id !== id) return false
+      watcher.joined(id)
+      return true
+    },
+    notify: (event, accept) => {
+      const close = prompts.remind(event, accept)
+      preCallLog('card', 'state=created', event.id)
+      return close
+    },
+    observe: (call, reading) => presence.update(call, reading),
+    othersPresent: presence.present,
+    changed: state => { win?.webContents.send('pre-call:changed', state); if (!preCall.armed()) watcher.cleared() },
+  })
+  ipcMain.handle('pre-call:state', () => preCall.state())
+  ipcMain.handle('pre-call:cancel', (_e, id: unknown) => { if (typeof id === 'string' && preCall.state()?.meetingId === id) preCall.cancel() })
+  powerMonitor.on('suspend', () => { suspended = true; preCall.cancel() })
+  powerMonitor.on('lock-screen', () => { locked = true; preCall.cancel() })
+  powerMonitor.on('resume', () => { suspended = false; signals.invalidateCalendar() })
+  powerMonitor.on('unlock-screen', () => { locked = false; signals.invalidateCalendar() })
+  onMeetingStart(() => preCall.clear())
+  app.on('will-quit', () => preCall.clear())
   const preferences = loadSettings(join(userDataDir(), 'settings.json'))
+  detectionChanged = on => {
+    preCall.cancel()
+    watcher.setDetectionEnabled(on)
+    if (on) return
+    micWatch?.stop()
+    micWatch = undefined
+    signals = makeSignals()
+    lastReading = undefined
+  }
+  detectionChanged(detectsMeetings(preferences))
+  if (!isFake() && process.platform === 'darwin' && meetingRemindersSetting(preferences) === 'before-calendar') void notificationPermission.status()
   const visibility = visibilityOf(preferences, platform)
-  let showRecordingPill = visibility.showRecordingPill
+  let recordingIndicator = visibility.recordingIndicator
   const widget = createWidget({
-    showRecordingPill: () => showRecordingPill,
+    recordingIndicator: () => recordingIndicator,
+    notch: () => displayNotch,
     os: platform, windowOs: process.platform,
     open: (id) => goTo(`/note/${id}`),
     stop: (id) => { stopMeeting(id, 'widget') },
@@ -516,7 +627,7 @@ function startDetection() {
   // the menu bar: open, new note or stop, quit; Yogurt stays there with its window closed
   const tray = createTray({
     show: !BACKGROUND, visible: visibility.showInMenuBar, showNextMeeting: preferences.showNextMeeting,
-    showRecordingPill: () => showRecordingPill,
+    recordingIndicatorVisible: () => recordingIndicator !== 'off',
     open: () => { presented++; showMain() },
     newNote: () => { if (!activeMeeting()) begin({ title: '', event: null, app: null }) },
     stop: (id) => { stopMeeting(id, 'menu') },
@@ -540,8 +651,8 @@ function startDetection() {
   })
   refreshCalendarConsumers = () => { signals.invalidateCalendar(); void tray.refreshCalendar() }
   menuBar = tray
-  recordingPillChanged = (on) => {
-    showRecordingPill = on
+  recordingIndicatorChanged = (value) => {
+    recordingIndicator = value
     widget.visibilityChanged()
     tray.refresh()
   }
@@ -599,15 +710,11 @@ app.whenReady().then(() => {
   quietStart = createQuietStart({ reason: started, quit: () => app.quit(), busy: () => busyNow() })
   // Local Electron launches need the same Dock icon as the packaged application.
   if (!app.isPackaged && process.platform === 'darwin') app.dock?.setIcon(join(__dirname, '../../build/icon.png'))
+  const askOnboarding = !isFake() || !!process.env.YOGURT_FAKE_PERMISSIONS
+  if (askOnboarding) beginReminderOnboarding(join(userDataDir(), 'settings.json'))
   const settings = loadSettings(join(userDataDir(), 'settings.json'))
   // Repair conflicting saved choices before the first window or recording.
-  const visible = visibilityOf(settings, platform)
-  if ((visible.showInDock && settings.showInDock === false) || (visible.showRecordingPill && settings.showRecordingPill === false)) {
-    updateSettings(join(userDataDir(), 'settings.json'), {
-      ...(visible.showInDock && { showInDock: undefined }),
-      ...(visible.showRecordingPill && { showRecordingPill: undefined }),
-    })
-  }
+  const visible = migrateVisibility(join(userDataDir(), 'settings.json'), settings, platform)
   setDockVisible(visible.showInDock)
   // the theme picked in Settings; the system's when none
   nativeTheme.themeSource = settings.theme ?? 'system'
@@ -618,6 +725,12 @@ app.whenReady().then(() => {
   generic()
   onLanguage(generic)
   if (isFake()) setHelper(fakeHelper)
+  if (platform === 'darwin') watchDisplayNotch(notch => {
+    const availabilityChanged = !!displayNotch !== !!notch
+    displayNotch = notch
+    updateWidgetVisibility()
+    if (availabilityChanged) win?.webContents.send('settings:notch-available', !!notch)
+  })
   // a moved or reinstalled Yogurt loses its login item: put it back if the person wanted it
   if (!isFake()) syncLoginItem(settings.openAtLogin)
   // Windows and Linux: the calendar is a pasted private calendar address, kept sealed with the system keychain
@@ -630,12 +743,20 @@ app.whenReady().then(() => {
     file: join(userDataDir(), 'settings.json'), get: getCalendar, seal: sealSecret, open: openSecret,
   }) : null
   if (calendarLinks) setCalendarLinkSource(calendarLinks, { alongside: !caps.calendarLink })
+  const usedGranola = isFake() ? process.env.YOGURT_FAKE_GRANOLA === '1' : granolaUsed()
+  // set once the voice model's download exists, further down
+  let speakersApartChanged: (() => void) | undefined
   const preferences = hookPreferences({
-    recordingPillChanged: on => recordingPillChanged(on),
+    betaChanged: (key) => { if (key === 'tellSpeakersApart') speakersApartChanged?.(); },
+    detectionChanged: on => detectionChanged(on),
+    usedGranola,
+    recordingIndicatorChanged: value => recordingIndicatorChanged(value),
+    notchAvailable: () => !!displayNotch,
     file: join(userDataDir(), 'settings.json'), permissions, kinds: supportedKinds(caps), os: platform,
     ...(calendarLinks && caps.calendarLink ? { calendarLinked: () => calendarLinks.status() === 'granted' } : {}),
     // fake mode asks the first-run questions only when a test sets the permissions
-    ask: !isFake() || !!process.env.YOGURT_FAKE_PERMISSIONS,
+    ask: askOnboarding,
+    calendarConnected: async () => (await calendarList()).calendars.some(c => c.enabled),
     setLogin: (on) => { if (!isFake()) setLoginItem(on) },
     setTrayVisible: (on) => menuBar?.setVisible(on),
     setShowNextMeeting: (on) => menuBar?.setShowNextMeeting(on),
@@ -670,9 +791,9 @@ app.whenReady().then(() => {
   const store = openStore(join(userDataDir(), 'yogurt.db'))
   storeRef = store
   store.markInterrupted()
-  initMeetings(store)
-  // the person's own names, never given to the other side: the one in Settings and the Mac's
   const settingsFile = join(userDataDir(), 'settings.json')
+  initMeetings(store, () => loadSettings(settingsFile))
+  // the person's own names, never given to the other side: the one in Settings and the Mac's
   setCalendarSelection(() => loadSettings(settingsFile))
   setCalendarOwnEmail(email => {
     try { if (store.rememberOwnEmail(email)) win?.webContents.send('meetings:changed') }
@@ -697,7 +818,10 @@ app.whenReady().then(() => {
   // meetings are read with a better one from the recording after they end (#107)
   let rereads: ReturnType<typeof createRereads> | undefined
   const asrNow = () => { const i = setup.installed(); return i && asrFor(i, spokenSetting(loadSettings(settingsFile))) }
+  // Abort notes before any recording path can warm speech (including capture restarts and Resume).
+  onMeetingStart(() => queue.recordingChanged())
   hookTranscription({ store, modelPath: () => asrNow()?.path, smallerModels: () => setup.installed()?.smallerAsr ?? [],
+    beforeLoad: () => queue.beforeSpeech(),
     // Parakeet for the languages it covers, once it is downloaded and checked (whisper reads everything until then, and with the kill switch)
     parakeet: () => { const i = setup.installed(); return i?.parakeet && i.lid && !parakeetOff() ? { model: i.parakeet, lid: i.lid } : undefined },
     parakeetOff,
@@ -758,6 +882,7 @@ app.whenReady().then(() => {
   })
   // each meeting's audio lives in its own folder; a crash keeps what was recorded up to the last 5 s flush
   hookCapture({ dirOf: (id) => join(userDataDir(), 'meetings', id), onStart: onMeetingStart, onStop: onMeetingStop, speech: (id) => speechLocaleFor(id),
+    beforeSpeech: () => queue.beforeSpeech(),
     mic: () => loadSettings(settingsFile).mic ?? null,
     // recording that can't go on ends the meeting, with the notes kept
     stopMeeting: (id) => { stopMeeting(id, 'recorder') } })
@@ -787,7 +912,20 @@ app.whenReady().then(() => {
   // first run: the notes model lands after recording already works; jobs wait in the queue for it
   // the embedding model (meaning search across meetings) runs in the same worker and is let go with the notes model
   const embedder = createEmbedder({ engine, modelPath: () => setup.installed()?.embed, id: bundledCatalog.embedding.id, dims: bundledCatalog.embedding.dims })
-  const queue = createQueue({ recording: () => !!activeMeeting(), smallMac, idleMs: memory.idleMs, backlogMs: transcriptionBacklogMs, onIdle: () => { void model.unload().catch(e => console.error('letting the notes model go failed', e)); void embedder.unload() }, modelReady: () => !!setup.notesPath() })
+  const queue = createQueue({ recording: () => !!activeMeeting(), smallMac, idleMs: memory.idleMs, backlogMs: transcriptionBacklogMs, onIdle: async () => { await Promise.all([model.unload().catch(e => console.error('letting the notes model go failed', e)), embedder.unload()]) }, modelReady: () => !!setup.notesPath() })
+  // set once the voice model exists, further down
+  let voiceActivity: (() => { file: string; inUse: boolean; fraction?: number } | undefined) | undefined
+  const modelStorage = createModelStorage({ dir: modelsFolder(), catalog: loadCatalog({ bundled: bundledCatalog, licenses }),
+    activity: () => {
+      const activity = setup.modelActivity(), voice = voiceActivity?.()
+      // the voice model counts as in use while Tell speakers apart is on, and as downloading while it is fetched
+      return { ...activity, downloads: voice?.fraction === undefined ? activity.downloads : new Map([...activity.downloads, [voice.file, voice.fraction]]),
+        inUse: [...modelsInUse(setup.installed(), model.loaded()), ...(voice?.inUse ? [voice.file] : [])], installed: setup.installed(), parakeetOff: !!parakeetOff() }
+    },
+    ...(isFake() ? { sha256Override: 'FAKE' } : {}),
+  })
+  ipcMain.handle('models:list', () => modelStorage.list())
+  ipcMain.handle('models:remove', (event, id: unknown) => event.sender === win?.webContents ? modelStorage.remove(id) : 'failed')
   ipcMain.handle('setup:remove-upgrade', () => setup.removeUpgrade(remove => queue.enqueue(async () => {
     await model.unload()
     remove()
@@ -798,7 +936,6 @@ app.whenReady().then(() => {
   const indexer = createIndexer({ store, library, embedder, queue })
   indexerRef = indexer
   setup.onEmbedModel(() => void indexer.schedule())
-  onMeetingStart(() => queue.recordingChanged())
   onMeetingStop(() => queue.recordingChanged())
   // the meeting is read into the model as it happens, so its notes start within seconds of stopping
   const readAhead = hookReadAhead({
@@ -810,11 +947,55 @@ app.whenReady().then(() => {
   const removeRecording = (id: string, automatic = false) => deleteRecording(id, {
     store, dirOf: id => join(userDataDir(), 'meetings', id),
     busy: id => resumingId === id || stopSavePending(id),
-    settle: async id => { await rejoined; await recordingFinished(id); await transcriptFinished(id) },
+    // the voices are told apart from the recording: it stays until that is done
+    settle: async id => { await rejoined; await recordingFinished(id); await transcriptFinished(id); await voices.settled(id) },
     removed: id => { for (const w of BrowserWindow.getAllWindows()) w.webContents.send('audio:deleted', id) },
     ...(automatic ? { keep: endedAt => keepsRecording(loadSettings(settingsFile), endedAt) } : {}),
   })
+  // who is who by voice on the other side, once a meeting is finished: before its summary (voices/)
+  // off unless turned on in Settings → Beta (a test asks for its stand-in with YOGURT_FAKE_VOICES)
+  const speakersApart = () => tellsSpeakersApart(loadSettings(settingsFile)) || (isFake() && process.env.YOGURT_FAKE_VOICES === '1')
+  // its model comes in the background once recording works, like the other models after the first (never in fake mode)
+  const voicesModel = voiceModel({
+    item: bundledCatalog.voices, dir: modelsFolder(), download: modelDownloads(), on: speakersApart,
+    ready: () => !isFake() && setup.state.phase === 'ready',
+    changed: state => win?.webContents.send('voices:state', state),
+  })
+  // once it is here, meetings recorded earlier whose recording is still on the computer are told apart by themselves
+  const fetchVoiceModel = () => { if (setup.state.phase === 'ready') void voicesModel.ensure().then(() => voices.catchUp()) }
+  setup.onState(fetchVoiceModel)
+  speakersApartChanged = () => { win?.webContents.send('voices:state', voicesModel.state()); fetchVoiceModel() }
+  voiceActivity = () => {
+    const file = voicesModel.file, state = voicesModel.state()
+    return file ? { file, inUse: state.phase !== 'off', ...(state.phase === 'downloading' ? { fraction: state.fraction } : {}) } : undefined
+  }
+  ipcMain.handle('voices:state', () => voicesModel.state())
+  ipcMain.handle('voices:retry', () => { void voicesModel.retry().then(() => voices.catchUp()) })
+  // the slow part, listening, is done while the meeting records, so little is left when it stops (voices/precompute.ts).
+  // Not on a small Mac: the speech models need its memory while it records, and the pass does it all afterwards
+  const early = hookPrecompute({
+    store, on: () => !isFake() && !smallMac && speakersApart(), model: voicesModel.path, backlogMs: transcriptionBacklogMs,
+    onStart: onMeetingStart, onStop: onMeetingStop,
+    onAudio: (fn) => onCaptureStart((c, id) => fn(id, (cb) => c.on('pcm', (track, ms, samples) => cb(track, ms, samples)))),
+    embed: embedProcess(join(__dirname, 'voices.js')), dirOf: (id) => join(userDataDir(), 'meetings', id),
+  })
+  const voices = hookVoices({
+    early,
+    store, queue, on: speakersApart, model: voicesModel.path, off: isFake() && process.env.YOGURT_FAKE_VOICES !== '1', fake: isFake(),
+    trackFile: (id, track) => trackFile(meetingDir(id), track, audioKinds),
+    passed: passedMeetings(join(userDataDir(), 'voices-passed.json')),
+    meetings: () => store.meetings({ limit: 1000 }).filter(m => m.state === 'stopped' || m.state === 'done').map(m => m.id),
+    helper: audioHelperPath, tellApart: voicesProcess(join(__dirname, 'voices.js')),
+    changed: (id) => { win?.webContents.send('transcript:speakers', id); sendWidgetTranscript('transcript:speakers', id); win?.webContents.send('meetings:changed'); notes.applyPeople(id) },
+  })
+  // every finished meeting, whenever its summary is written (or never): once its transcript and the call's names are in.
+  // One transcribed later from its recording gets its turn then (savedTranscriptions)
+  onMeetingStopSaved((m) => {
+    if (m.transcriptionDeferred) return
+    void recordingFinished(m.id).then(() => transcriptFinished(m.id)).then(() => callNames.finished(m.id)).then(() => voices.run(m.id)).then(() => voices.catchUp()).catch((e) => console.error('voices: could not start after the meeting', e))
+  })
   const notes = hookNotes({
+    voiced: (id) => voices.forSummary(id),
     summarized: id => { folderSuggestions.schedule(id); void removeRecording(id, true) },
     // Windows and Linux: a note waiting while the model loads says so (a Mac shows what it always did)
     showLoading: platform !== 'darwin',
@@ -826,7 +1007,8 @@ app.whenReady().then(() => {
     changed: () => { win?.webContents.send('meetings:changed'); void indexer.schedule() },
   })
   let finishing = false, discardUnsaved = false
-  busyNow = () => !!activeMeeting() || queue.busy() || setup.state.phase === 'checking' || setup.state.phase === 'downloading'
+  // transcribing a saved recording (an upload, a meeting transcribed after the call) counts too: quitting lost it (#241)
+  busyNow = () => !!activeMeeting() || transcribing() || queue.busy() || setup.state.phase === 'checking' || setup.state.phase === 'downloading'
   const savedTranscriptions = createSavedTranscriptions({
     store, ready: () => !!setup.installed()?.asr, recording: () => !!activeMeeting() || !!resumingId || finishing, live: transcriptOpen,
     tracks: async id => {
@@ -839,14 +1021,20 @@ app.whenReady().then(() => {
       }
       return tracks
     },
-    transcribe: (id,tracks,options) => transcribeRecorded(id,tracks,undefined,options),
+    transcribe: async (id, tracks, options) => {
+      await callNames.finished(id)
+      return transcribeRecorded(id, tracks, undefined, { ...options, nameOf: callNames.savedNames(id) })
+    },
     draft:id=>win?.webContents.send('transcript:draft',id),
     changed: (id,replaced) => {
       win?.webContents.send('meetings:changed');if(replaced){win?.webContents.send('transcript:replaced',id);void indexer.schedule()}
       // read again with the bigger whisper: notes nobody edited were written from the small one's transcript, so they are written again
-      if(replaced&&rereads?.reread(id)&&store.notes(id).enhanced?.trim()&&!store.notes(id).edited)void notes.writeAgain(id)
+      if(replaced&&!store.meeting(id)?.summaryManual&&rereads?.reread(id)&&store.notes(id).enhanced?.trim()&&!store.notes(id).edited)void notes.writeAgain(id)
     },
-    summarize: id => {void notes.writeAgain(id)},
+    // a recording transcribed from its saved audio (an upload, a meeting transcribed after the call or by hand) is
+    // finished too: its voices are told apart then, and its summary waits for them as after a meeting (notes/index.ts)
+    transcribed: id => { void voices.run(id) },
+    summarize: id => { void voices.forSummary(id).then(() => notes.writeAgain(id)); conversations.refresh() },
   })
   const uploads = hookAudioUploads({
     root: join(userDataDir(), 'meetings'), store, window: () => win, exiting: () => allowQuit,
@@ -928,6 +1116,10 @@ app.whenReady().then(() => {
   }
   // Both Ask surfaces share saved conversations and the same recording-first model queue.
   const conversations = hookConversations({
+    betaEnabled: () => true,
+    locale: () => app.getSystemLocale(),
+    // test mode's stand-in model makes no tool calls: it answers the one-shot way
+    agentEnabled: () => !isFake() && agentEnabled(true, bundledCatalog.models.find(m => m.builds.some(b => basename(setup.notesPath() ?? '') === b.url.split('/').pop()))?.id),
     store, library, indexer, embedder, queue, model,
     send: (v) => {
       win?.webContents.send('conversations:changed', v)
@@ -973,9 +1165,16 @@ app.whenReady().then(() => {
   ipcMain.handle('conversations:ask', (_e, id: unknown, q: unknown) => {
     if ((id !== null && !isId(id)) || typeof q !== 'string' || !q.trim()) return null
     if (askUnavailable()) return { waitsForMeeting: true }
-    return conversations.ask(id, q).id
+    const result = conversations.ask(id, q)
+    return result.waitsForTranscript ? { waitsForTranscript: true } : result.id
   })
   ipcMain.on('conversations:stop', (_e, id: unknown) => { if (isId(id)) conversations.stop(id) })
+  ipcMain.handle('conversations:regenerate', (_e, id: unknown, turnId: unknown) => {
+    if (!isId(id) || typeof turnId !== 'number' || !Number.isSafeInteger(turnId) || turnId <= 0) return null
+    if (askUnavailable()) return { waitsForMeeting: true }
+    const result = conversations.regenerate(id, turnId)
+    return result.waitsForTranscript ? { waitsForTranscript: true } : result.id
+  })
   ipcMain.on('conversations:warm', (_e, id: unknown) => { if (isId(id)) conversations.warm(id) })
   ipcMain.handle('conversations:rename', (_e, id: unknown, title: unknown) => { if (isId(id) && typeof title === 'string') conversations.rename(id, title) })
   ipcMain.handle('conversations:delete', (_e, id: unknown) => { if (isId(id)) conversations.remove(id) })
@@ -997,49 +1196,63 @@ app.whenReady().then(() => {
   const foldersChanged = () => { win?.webContents.send('folders:changed'); folderSuggestions.refresh() }
   hookFolders({ store, changed: foldersChanged })
   // every meeting to one file and back; what an import adds shows up on home
-  hookBackup({ getRecordingPill: () => visibilityOf(loadSettings(settingsFile), platform).showRecordingPill,
-    setRecordingPill: preferences.setRecordingPill, db: store.db, meetingsDir: join(userDataDir(), 'meetings'), window: () => win, recording: () => !!activeMeeting() || !!resumingId,
+  /** a finished meeting's recordings as they were made, one per side: what AI apps are given and what the export folder gets */
+  const recordingFiles = async (id: string) => {
+    await rejoined; await recordingSettled(id)
+    return (['me', 'them'] as const).flatMap((track) => { const path = trackFile(meetingDir(id), track, audioKinds); return path ? [{ track, path }] : [] })
+  }
+  hookBackup({ getRecordingIndicator: () => visibilityOf(loadSettings(settingsFile), platform).recordingIndicator,
+    setRecordingIndicator: preferences.setRecordingIndicator, db: store.db, meetingsDir: join(userDataDir(), 'meetings'), window: () => win, recording: () => !!activeMeeting() || !!resumingId,
     changed: () => { win?.webContents.send('meetings:changed'); win?.webContents.send('conversations:list', conversations.list()); void indexer.refresh(); folderSuggestions.refresh() },
     beforeExport: () => { notes.retryDrafts(); return notes.pendingDraftId() } })
   // a copy of each meeting in the person's own folder, kept up to date; the database itself stays here
-  hookAutoExport({ settingsFile, indexFile: join(userDataDir(), 'auto-export.json'), store, window: () => win,
+  hookAutoExport({ settingsFile, indexFile: join(userDataDir(), 'auto-export.json'), store, window: () => win, audio: recordingFiles,
     credit: () => includesRecordingCredit(loadSettings(settingsFile)), busy: (id) => ['waiting', 'writing'].includes(notes.view(id).status) })
   // AI apps change things only through the functions behind the app's own buttons
   const noteSaved = (id: string, r: ReturnType<typeof notes.replace>) => { if (r === 'saved') win?.webContents.send('meetings:changed'); return r }
+  const meetingActions: McpApp = {
+    ask: (question, chips) => conversations.askOnce(question, chips),
+    comingUp: () => calendarComingUp(),
+    calendarDay: (at) => calendarDay(at),
+    settings: () => preferences.read(),
+    changed: (what) => { if (what === 'folders') foldersChanged(); else win?.webContents.send('meetings:changed') },
+    // a meeting from another notes app: on home, in the library for Ask, and offered a folder like any other
+    imported: (id) => { win?.webContents.send('meetings:changed'); void indexer.schedule(); folderSuggestions.schedule(id) },
+    rename: (id, title) => !!renameMeeting(id, title),
+    setAttendees: (id, people) => setPeople(id, people),
+    linkEvent: (id, eventId, day) => linkMeetingEvent(id, eventId, day).catch(() => false),
+    unlinkEvent: (id) => !!unlinkEvent(id),
+    trash: (id) => trashMeeting(id),
+    restore: (id) => restoreMeeting(id),
+    setMyNotes: (id, md) => noteSaved(id, notes.replace(id, 'mine', md)),
+    setSummary: (id, md) => noteSaved(id, notes.replace(id, 'enhanced', md)),
+    rewriteSummary: (id, instruction) => (['waiting', 'writing'].includes(notes.view(id).status) || !writeAgain(id, instruction) ? 'busy' : 'queued'),
+    notesReady: () => !!setup.notesPath(),
+    startRecording: (o) => recordingControls?.start(o) ?? Promise.resolve({ error: 'failed' as const }),
+    pauseRecording: (id, paused) => recordingControls?.pause(id, paused) ?? false,
+    stopRecording: (id) => { if (activeMeeting()?.id !== id) return false; stopMeeting(id, 'ai-app'); return true },
+    recording: () => activeMeeting(),
+    setJargon: (terms) => preferences.setJargon(terms),
+    setSpoken: (v) => preferences.setSpoken(v),
+    setSummaryLanguage: (v) => preferences.setSummaryLanguage(v),
+    setTranscriptionTiming: v => preferences.setTranscriptionTiming(v),
+    setSummaryTiming: v => preferences.setSummaryTiming(v),
+  }
+  const importer = meetingImporter({ store, me, app: meetingActions }, () => undefined, () => {})
+  const granolaRows = () => store.db.prepare("SELECT source_id, attendees FROM meetings WHERE source = 'import' AND source_id GLOB 'granola:*'").all() as { source_id: string; attendees: string }[]
+  hookGranola({
+    settingsFile, usedGranola, window: () => win, save: importer.one,
+    sourceIds: () => granolaRows().map(row => row.source_id),
+    garbledSourceIds: () => granolaRows().filter(row => garbledPeople(JSON.parse(row.attendees))).map(row => row.source_id),
+    recording: () => !!activeMeeting() || !!resumingId,
+    previouslyImported: () => !!store.db.prepare("SELECT 1 FROM meetings WHERE source = 'import' AND source_id GLOB 'granola:*' LIMIT 1").get(),
+  })
   void hookMcp({
     store, profile: userDataDir(), me, version: app.getVersion(),
     enabled: () => !!loadSettings(settingsFile).aiApps, setEnabled: (on) => { updateSettings(settingsFile, { aiApps: on || undefined }) },
     changesEnabled: () => !!loadSettings(settingsFile).aiAppChanges, setChangesEnabled: (on) => { updateSettings(settingsFile, { aiAppChanges: on || undefined }) },
-    app: {
-      ask: (question, chips) => conversations.askOnce(question, chips),
-      comingUp: () => calendarComingUp(),
-      calendarDay: (at) => calendarDay(at),
-      settings: () => preferences.read(),
-      changed: (what) => { if (what === 'folders') foldersChanged(); else win?.webContents.send('meetings:changed') },
-      // a meeting from another notes app: on home, in the library for Ask, and offered a folder like any other
-      imported: (id) => { win?.webContents.send('meetings:changed'); void indexer.schedule(); folderSuggestions.schedule(id) },
-      rename: (id, title) => !!renameMeeting(id, title),
-      setAttendees: (id, people) => setPeople(id, people),
-      linkEvent: (id, eventId, day) => linkMeetingEvent(id, eventId, day).catch(() => false),
-      unlinkEvent: (id) => !!unlinkEvent(id),
-      trash: (id) => trashMeeting(id),
-      restore: (id) => restoreMeeting(id),
-      setMyNotes: (id, md) => noteSaved(id, notes.replace(id, 'mine', md)),
-      setSummary: (id, md) => noteSaved(id, notes.replace(id, 'enhanced', md)),
-      rewriteSummary: (id, instruction) => (['waiting', 'writing'].includes(notes.view(id).status) || !writeAgain(id, instruction) ? 'busy' : 'queued'),
-      notesReady: () => !!setup.notesPath(),
-      startRecording: (o) => recordingControls?.start(o) ?? Promise.resolve({ error: 'failed' as const }),
-      pauseRecording: (id, paused) => recordingControls?.pause(id, paused) ?? false,
-      stopRecording: (id) => { if (activeMeeting()?.id !== id) return false; stopMeeting(id, 'ai-app'); return true },
-      recording: () => activeMeeting(),
-      setJargon: (terms) => preferences.setJargon(terms),
-      setSpoken: (v) => preferences.setSpoken(v),
-      setSummaryLanguage: (v) => preferences.setSummaryLanguage(v),
-    },
-    audio: async (id) => {
-      await rejoined; await recordingSettled(id)
-      return (['me', 'them'] as const).flatMap((track) => { const path = trackFile(meetingDir(id), track, audioKinds); return path ? [{ track, path }] : [] })
-    },
+    app: meetingActions,
+    audio: recordingFiles,
     send: (clients) => { quietStart?.clients(clients.length); win?.webContents.send('mcp:clients', clients) },
   })
   // notes only for a meeting that exists: saving one for an unknown id would throw (its row must exist)
@@ -1269,8 +1482,7 @@ app.whenReady().then(() => {
     } catch (e) { console.warn('tidying prepared notes failed', e) }
   }
   tidyPrepared(); setInterval(tidyPrepared, 60_000).unref()
-  // the iPhone companion: never started until the iPhone app ships (YOGURT_PHONE=1 turns it on); then off until a phone
-  // is paired or Settings starts pairing. Tests also need YOGURT_FAKE_COMPANION=1
+  // The companion starts listening only when a phone is paired or Settings starts pairing.
   app.on('will-quit', () => { void companion?.stop() })
   const meetingsChanged = () => { win?.webContents.send('meetings:changed'); win?.webContents.send('folders:changed') }
   const companionOn = companionWanted(process.env, isFake())
@@ -1278,7 +1490,7 @@ app.whenReady().then(() => {
   if (companionOn && !safeStorage.isEncryptionAvailable()) console.warn('COMPANION key not sealed: no system keychain')
   const companionReady = !companionOn ? Promise.resolve(undefined) : createCompanion({
     store, userDataDir: userDataDir(), seal: sealSecret, open: openSecret, appVersion: app.getVersion(),
-    deviceName: () => os.hostname().replace(/\.local$/i, ''), recording: () => !!activeMeeting(),
+    deviceName: companionDeviceName, recording: () => !!activeMeeting(),
     log: (...parts) => console.info(...parts),
     // the phone's question asked like one in Ask (it is kept there too), answered once it's written
     ask: async (question, scope) => {
@@ -1385,34 +1597,7 @@ app.whenReady().then(() => {
     }
     return was
   })
-  ipcMain.handle('search:people', () => store.searchPeople())
-  ipcMain.handle('search:query', async (_e, q: unknown, folder: unknown, filters: unknown) => {
-    if (typeof q !== 'string') return []
-    const query = q.slice(0, 200)
-    const known = store.searchPeople()
-    if (filters !== undefined && (!Array.isArray(filters) || filters.length > 20 || filters.some(p =>
-      !p || typeof p.name !== 'string' || !(p.email === null || typeof p.email === 'string')))) return []
-    const people = (filters ?? []) as Array<{ name: string; email: string | null }>
-    if (people.some(p => !known.some(k => searchPersonKey(k) === searchPersonKey(p)))) return []
-    const personSearch = people.length > 0 || matchSearchPeople(query, known).matches.length > 0
-    // opened from a folder's page: only its meetings
-    const sp = isId(folder) ? folder : undefined
-    // fake mode: short questions answer late, so a test can see an older answer never replace a newer one
-    if (isFake() && process.env.YOGURT_FAKE_SEARCH_SLOW === '1' && query.trim().length <= 4) await new Promise((r) => setTimeout(r, 1000))
-    const hits = query.trim() || personSearch
-      ? store.search(query, personSearch ? Infinity : 30, sp, { locale: app.getLocale(), language: uiLanguage(), people })
-      : undefined
-    if (hits && !hits.length) return []
-    const cards = store.meetingCards({ limit: hits?.length ?? 3, folder: sp, ids: hits?.map(h => h.meetingId) })
-    const byId = new Map(cards.map(c => [c.id, c]))
-    return (hits ?? cards.map(c => ({ meetingId: c.id, parts: [], confident: false }))).flatMap(hit => {
-      const card = byId.get(hit.meetingId)
-      if (!card) return []
-      const folder = card.folders?.find(f => f.id === sp) ?? card.folders?.[0]
-      return [{ meetingId: card.id, title: card.title, startedAt: card.startedAt, attendees: card.attendees,
-        folder, preview: card.preview, parts: hit.parts, confident: hit.confident }]
-    })
-  })
+  hookSearch(store)
   // the window's own moves (home, a note from the list): remembered here so a reload stays where it was
   ipcMain.on('nav:go', (_e, r: unknown) => {
     if (!isAppRoute(r)) return
@@ -1425,7 +1610,7 @@ app.whenReady().then(() => {
   // opened at login: just the menu bar, until a call or a click
   // opened by an AI app's yogurt-mcp: the same, so no window jumps in front of it, and no call watching either (#147)
   if (quietStart!.window()) createWindow()
-  startDetection()
+  startDetection(() => calendarLinks?.invalidate())
   void setup.start()
   // new versions from GitHub Releases, downloaded in the background and installed on quit
   const updatesAvailable = updatesOn({ packaged: app.isPackaged, fake: isFake(), profile: !!process.env.YOGURT_USER_DATA, platform: process.platform, appImage: !!process.env.APPIMAGE,
@@ -1439,5 +1624,7 @@ app.whenReady().then(() => {
   app.on('activate', showMain)
 })
 
-// on a Mac Yogurt lives on in the menu bar, so it still notices calls; Quit is in its menu
-app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })
+// Yogurt lives on in the menu bar / notification area with no window, so it still notices calls; Quit is in its menu.
+// The listener must stay (without one Electron quits by itself). Quitting here on Windows ended a Yogurt started at
+// login: its main window never opened, so clicking "Take notes" on the call card closed its only window and quit.
+app.on('window-all-closed', () => {})
