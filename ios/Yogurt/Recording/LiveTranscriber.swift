@@ -93,7 +93,7 @@ enum LiveTranscription {
     /// The best transcriber this iPhone has for the language: SpeechAnalyzer, else the older on-device recogniser.
     /// nil when neither can run here; the notice then says why.
     static func start(locale: Locale, events: TranscriberEvents, relay: TranscriberRelay) async {
-        if let analyzer = await AnalyzerTranscriber.make(locale: locale, events: events) {
+        if #available(iOS 26, *), let analyzer = await AnalyzerTranscriber.make(locale: locale, events: events) {
             guard relay.attach(analyzer) else { return }
             do {
                 try await analyzer.run()
@@ -119,6 +119,7 @@ enum LiveTranscription {
 /// SpeechAnalyzer holds back the last words it heard until it hears more. So Pause finishes the analyzer listening, the
 /// way Stop does, and those words settle while paused; the next audio starts another, on the recording's clock. (One
 /// told to finalize mid-run and then fed more audio transcribes what follows badly.)
+@available(iOS 26, *)
 final class AnalyzerTranscriber: LiveTranscriber, @unchecked Sendable {
     private let transcriber: SpeechTranscriber
     private let format: AVAudioFormat
@@ -345,14 +346,15 @@ final class RecognizerTranscriber: LiveTranscriber, @unchecked Sendable {
         open += 1
         let report = events.result
         var ended = false
+        var utterances = RecognizerUtterances()
         let task = recognizer.recognitionTask(with: req) { [weak self] result, error in
-            if let result {
+            // a pause settles what was said (metadata, not isFinal) and the next results start over without it
+            if let result, let heard = utterances.take(result.bestTranscription.formattedString,
+                                                         settled: result.isFinal || result.speechRecognitionMetadata != nil) {
                 let segs = result.bestTranscription.segments
                 let start = base + Int((segs.first?.timestamp ?? 0) * 1000)
                 let end = base + Int(((segs.last?.timestamp ?? 0) + (segs.last?.duration ?? 0)) * 1000)
-                let text = result.bestTranscription.formattedString
-                let final = result.isFinal
-                Task { @MainActor in report(text, start, max(start, end), final) }
+                Task { @MainActor in report(heard.text, start, max(start, end), heard.isFinal) }
             }
             guard let self, !ended, error != nil || result?.isFinal == true else { return }
             ended = true
@@ -360,6 +362,42 @@ final class RecognizerTranscriber: LiveTranscriber, @unchecked Sendable {
         }
         tasks.append(task)
         if tasks.count > 3 { tasks.removeFirst() }
+    }
+}
+
+// MARK: - A saved recording
+
+enum FileTranscription {
+    /// The transcript of a recording that arrived as audio (from Apple Watch), in the lines a live one settles into.
+    /// nil when this iPhone doesn't transcribe the language, or speech recognition is turned off for Yogurt.
+    static func lines(of audio: URL, locale: Locale) async throws -> [LocalRecording.Line]? {
+        // Saved Watch audio still syncs to the computer for transcription on older iOS.
+        guard #available(iOS 26, *) else { return nil }
+        let status = SFSpeechRecognizer.authorizationStatus()
+        guard status != .denied, status != .restricted, SpeechTranscriber.isAvailable,
+              let supported = await SpeechTranscriber.supportedLocale(equivalentTo: locale) else { return nil }
+        let transcriber = SpeechTranscriber(locale: supported, transcriptionOptions: [], reportingOptions: [], attributeOptions: [.audioTimeRange])
+        if await AssetInventory.status(forModules: [transcriber]) != .installed,
+           let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+            try await request.downloadAndInstall()
+        }
+        let file = try AVAudioFile(forReading: audio)
+        let analyzer = SpeechAnalyzer(modules: [transcriber])
+        async let heard = transcriber.results.reduce(into: LiveTranscript()) { transcript, r in
+            transcript.update(String(r.text.characters), startMs: ms(r.range.start), endMs: ms(r.range.end), isFinal: true)
+        }
+        do {
+            if let end = try await analyzer.analyzeSequence(from: file) {
+                try await analyzer.finalizeAndFinish(through: end)
+            } else {
+                await analyzer.cancelAndFinishNow()
+            }
+        } catch {
+            // the results end, so nothing waits on them
+            await analyzer.cancelAndFinishNow()
+            throw error
+        }
+        return try await heard.lines
     }
 }
 

@@ -1,3 +1,4 @@
+import { ActionTooltip } from '../components/ActionTooltip'
 import { transcriptRowKey, transcriptSpeaker } from '../../../shared/transcript'
 import { isMine } from '../../../shared/micVoice'
 import { SPEAKER_COLORS } from '../../../shared/speakerColors'
@@ -5,11 +6,11 @@ import { widgetDragDelta, isWidgetClick, type WidgetPress } from '../../../share
 import { Loading } from '../components/Loading'
 import { bubbles, turns, withLive } from '../../../shared/transcript'
 import { Fragment, type CSSProperties, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { ArrowDown, MicOff, Pause, TriangleAlert } from '../components/Icons'
+import { ArrowDown, Loader, Pause, TriangleAlert } from '../components/Icons'
 import type { Segment, TranscriptPartial, WidgetView } from '../../../shared/types'
 import { formatElapsed } from '../../../shared/wave'
 import { t } from '../../../shared/i18n'
-import { MicFeedback, MicToggle } from '../components/MicToggle'
+import { MicToggle, useMicFeedback } from '../components/MicToggle'
 import { micIsOff } from '../../../shared/types'
 import { RecordingPill } from '../components/RecordingPill'
 import { LiveWords } from '../components/Transcript'
@@ -113,76 +114,95 @@ type RecordingProps = { view: WidgetView; time: string; layout: WidgetLayout }
 function Recording({ view, time, layout }: RecordingProps) {
   const card = useRef<HTMLDivElement>(null)
   const muted = micIsOff(view.micState)
+  const feedback = useMicFeedback(view.micState)
   const showFeedback = view.micState === 'unconfirmed' || view.micState === 'still-off'
-  const hover = useWidgetMorph(card, layout, (!!view.note && !view.note.passed) || showFeedback, time, muted)
+  const liveTranscript = !view.transcriptionDeferred && !view.transcriptionManual
+  const note = view.note
+  const permission = widgetSettings(note)
+  const micOnly = !liveTranscript && !note && !showFeedback && !feedback.delayed
+  const hover = useWidgetMorph(card, layout, (!!note && !note.passed) || showFeedback, time, muted, micOnly)
   const press = useDragOrClick(() => window.yogurt.widget.open(), hover)
-  return <RecordingPill ref={card} time={time} expanded={hover.open} muted={muted} data-testid="widget" data-kind="recording" role={hover.open ? 'group' : 'button'} tabIndex={0}
-    className="widget-morph" {...press}
+  return <ActionTooltip visibleText=".widget-time"><RecordingPill ref={card} time={time} expanded={hover.open} muted={muted} data-testid="widget" data-kind="recording" role={hover.open ? 'group' : 'button'} tabIndex={0}
+    className="widget-morph" data-mic-only={micOnly || undefined} {...press}
     onFocus={e => { if (e.target.matches(':focus-visible')) hover.focus(true) }}
     onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) hover.focus(false) }}
     onMouseMove={e => hover.pointer(e.clientX, e.clientY)}
     onMouseLeave={() => hover.pointer(-1, -1)}
-    aria-label={[t('Recording {title}', { title: view.title }), muted && t('Mic off in Yogurt')].filter(Boolean).join('. ')} title={view.note?.text ?? t('Recording {title}', { title: view.title })}>
+    aria-label={[t('Recording {title}', { title: view.title }), muted && t('Mic off in Yogurt')].filter(Boolean).join('. ')}>
     <div className="widget-mic-control" inert={!hover.open}><MicToggle pill id={view.meetingId} state={view.micState} /></div>
-    <Preview view={view} open={hover.open} />
-  </RecordingPill>
+    {!micOnly && <div data-testid="widget-preview" className="widget-preview" role="region" aria-label={liveTranscript ? t('Transcript') : t('Recording')} inert={!hover.open} aria-hidden={!hover.open}>
+      {feedback.message}
+      {note && <div className="widget-preview-warning" role="status">
+        <p data-testid="widget-note" data-tone={note.tone}><TriangleAlert data-testid="widget-warning" size={14} aria-hidden="true" />{note.text}</p>
+        {permission && <button className="workspace-button widget-settings" onClick={() => { void window.yogurt.permissions.open(permission) }}>{t('Open Settings')}</button>}
+      </div>}
+      {liveTranscript && <PreviewTranscript meetingId={view.meetingId} open={hover.open} />}
+    </div>}
+  </RecordingPill></ActionTooltip>
 }
 
-export function RecordingNotch({ view, time, layout }: RecordingProps) {
+// Muted, the right ear holds the pill's mute button beside the meter; both ears grow so the camera stays centred.
+const MUTED_EAR = 32
+
+export function RecordingNotch({ view, time, layout: given }: RecordingProps) {
   const card = useRef<HTMLDivElement>(null)
-  const [transcriptHeight, setTranscriptHeight] = useState(layout.open.height)
+  const [transcriptHeight, setTranscriptHeight] = useState(given.open.height)
   const muted = micIsOff(view.micState), stopping = view.kind === 'captured'
+  const layout = useMemo(() => muted ? { ...given, pill: { ...given.pill, x: given.pill.x - MUTED_EAR, width: given.pill.width + 2 * MUTED_EAR } } : given, [given, muted])
   const hover = useWidgetMorph(card, layout, false, time, muted)
   const status = stopping ? t('Stopping…') : view.paused ? t('Paused') : t('Recording')
-  const warning = view.note?.text ?? (view.micState === 'unconfirmed' ? t('Mic mute couldn’t be confirmed.') : view.micState === 'still-off' ? t('Mic is still off. Try again.') : undefined)
+  const warning = view.note?.text ?? (view.micState === 'unconfirmed' ? t('Mic mute couldn’t be confirmed.') : view.micState === 'still-off' ? t('Mic is still off.') : undefined)
   const detail = warning ?? status
   const live = !view.transcriptionManual && !view.transcriptionDeferred
-  const showStatus = live && (warning || view.paused || stopping)
+  const showStatus = warning || view.paused || stopping
   const { open, pill, notch } = layout
-  const height = live ? notch!.height + Math.min(open.height - notch!.height - 24, transcriptHeight) + (showStatus ? 24 : 0) : Math.max(44, notch!.height + 12)
+  const height = live ? notch!.height + Math.min(open.height - notch!.height - 24, transcriptHeight) + (showStatus ? 24 : 0) : Math.max(44, notch!.height + (showStatus ? 24 : 12))
   const vars = {
     '--compact-x': pill.x + 'px', '--compact-width': pill.width + 'px', '--ear-height': notch!.height + 'px',
     '--mark-ear': (notch!.x - pill.x) + 'px', '--camera-width': notch!.width + 'px',
-    '--right-room': (open.width - notch!.x - notch!.width) + 'px', '--compact-height': pill.height + 'px',
+    '--compact-height': pill.height + 'px', '--open-width': open.width + 'px',
     '--open-height': height + 'px', '--compact-sx': pill.width / open.width, '--compact-sy': pill.height / height,
   } as CSSProperties
-  return <section className="recording-notch" style={vars} data-open={hover.open} data-testid="recording-notch"
+  const panel = <section className="recording-notch" style={vars} data-open={hover.open} data-muted={muted || undefined} data-testid="recording-notch"
     data-state={stopping ? 'stopping' : view.paused ? 'paused' : muted ? 'muted' : 'recording'} aria-label={t('Recording {title}', { title: view.title })}
-    onMouseMove={e => hover.pointer(e.clientX, e.clientY)} onMouseLeave={() => hover.pointer(-1, -1)}
     onFocus={e => { if (e.target.matches(':focus-visible')) hover.focus(true) }}
     onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) hover.focus(false) }}>
     <div ref={card} className="notch-shape" aria-hidden="true" />
-    <button type="button" className="notch-open" aria-label={t('Open {title}', { title: view.title })} onClick={() => window.yogurt.widget.open()} />
+    <ActionTooltip><button type="button" className="notch-open" aria-label={t('Open {title}', { title: view.title })} onClick={() => window.yogurt.widget.open()} /></ActionTooltip>
     <div className="notch-ears" dir="ltr">
       <span className="notch-mark" aria-hidden="true"><Logo size={20} className="text-white" /></span>
       <div className="notch-mic" inert={!hover.open} aria-hidden={!hover.open}>
-        <MicToggle pill id={view.meetingId} state={view.micState} paused={view.paused || stopping} tooltip={muted ? t('Unmute') : t('Mute')} />
+        <MicToggle pill id={view.meetingId} state={view.micState} paused={view.paused || stopping} />
       </div>
       <div className="notch-readout">
         <span className="sr-only" role="status">{detail}</span>
-        <span className="notch-indicator" aria-hidden="true">{stopping ? <span className="notch-stopping">{status}</span> : view.paused ? <Pause size={15} fill="currentColor" />
-          : muted ? <MicOff size={15} /> : warning ? <TriangleAlert size={15} />
-          : <LevelBars testId="notch-level" height={15} stillBars />}
+        <span className="notch-indicator" aria-hidden="true">{stopping ? <Loader size={15} /> : view.paused ? <Pause size={15} fill="currentColor" />
+          : warning ? <TriangleAlert size={15} />
+          : <LevelBars testId="notch-level" height={15} className="text-[var(--pill-accent)]" stillBars />}
         </span>
-        <time role="timer" className={stopping ? 'notch-stopped-time' : undefined} aria-label={t('Recorded time')}>{time}</time>
       </div>
     </div>
     <div className="notch-reduced-header" aria-hidden="true" dir="ltr">
       <span className="notch-mark"><Logo size={20} className="text-white" /></span>
-      <span>{time}</span>
     </div>
-    {live && <div className="notch-panel" inert={!hover.open} aria-hidden={!hover.open} onClick={e => {
+    {(live || showStatus) && <div className="notch-panel" inert={!hover.open} aria-hidden={!hover.open} onClick={e => {
       if (!(e.target as HTMLElement).closest('button')) window.yogurt.widget.open()
     }}>
       {showStatus && <p className="notch-status" dir="auto" title={detail}>{detail}</p>}
-      <Preview view={view} open={hover.open} notch onHeight={setTranscriptHeight} />
+      {live && <div data-testid="widget-preview" className="widget-preview" dir="ltr" role="region" aria-label={t('Transcript')} inert={!hover.open} aria-hidden={!hover.open}>
+        <PreviewTranscript meetingId={view.meetingId} open={hover.open} notch onHeight={setTranscriptHeight} />
+      </div>}
     </div>}
   </section>
+  // Forwarded movement in the transparent window wakes hit testing before the pointer reaches the clip.
+  return <div className="h-full" onMouseMove={e => hover.pointer(e.clientX, e.clientY)} onMouseLeave={() => hover.pointer(-1, -1)}>
+    {panel}
+  </div>
 }
 
 const RECENT_LINES = 80
 
-function Preview({ view, open, notch = false, onHeight }: { view: WidgetView; open: boolean; notch?: boolean; onHeight?: (height: number) => void }) {
+function PreviewTranscript({ meetingId, open, notch = false, onHeight }: { meetingId: string; open: boolean; notch?: boolean; onHeight?: (height: number) => void }) {
   const [lines, setLines] = useState<Array<Omit<Segment, 'id'>>>([])
   const [parts, setParts] = useState<Record<string, TranscriptPartial>>({})
   const [loaded, setLoaded] = useState(false)
@@ -197,7 +217,7 @@ function Preview({ view, open, notch = false, onHeight }: { view: WidgetView; op
   useEffect(() => {
     let alive = true
     // A hover shows recent context, read as a tail; the full transcript stays in the meeting.
-    const refresh = () => { void window.yogurt.transcript.get(view.meetingId, { hidden: true, last: RECENT_LINES }).then((recent) => {
+    const refresh = () => { void window.yogurt.transcript.get(meetingId, { hidden: true, last: RECENT_LINES }).then((recent) => {
       if (!alive) return
       setLines(current => {
         const merged = new Map(current.map(s => [`${s.track}:${s.startMs}`, s]))
@@ -207,7 +227,7 @@ function Preview({ view, open, notch = false, onHeight }: { view: WidgetView; op
       setLoaded(true); setFailed(false)
     }, () => { if (alive) { setLoaded(true); setFailed(true) } }) }
     const offSegment = window.yogurt.transcript.onSegment((s) => {
-      if (s.meetingId !== view.meetingId) return
+      if (s.meetingId !== meetingId) return
       setLines(current => recentOnly([...current.filter(l => l.track !== s.track || l.startMs !== s.startMs), s].filter(l => !l.hidden).sort((a, b) => a.startMs - b.startMs)))
       setParts(current => {
         const had = current[s.track]
@@ -219,13 +239,13 @@ function Preview({ view, open, notch = false, onHeight }: { view: WidgetView; op
       })
     })
     const offPartial = window.yogurt.transcript.onPartial(p => {
-      if (p.meetingId !== view.meetingId) return
+      if (p.meetingId !== meetingId) return
       setParts(current => { const next = { ...current }; if (p.text) next[p.track] = p; else delete next[p.track]; return next })
     })
-    const offNames = window.yogurt.transcript.onSpeakers(id => { if (id === view.meetingId) refresh() })
+    const offNames = window.yogurt.transcript.onSpeakers(id => { if (id === meetingId) refresh() })
     refresh()
     return () => { alive = false; offSegment(); offPartial(); offNames() }
-  }, [view.meetingId])
+  }, [meetingId])
   const grouped = useMemo(() => turns(withLive(lines, Object.values(parts).map(p => ({
     ...p, words: p.words ?? [], endMs: p.words?.at(-1)?.endMs ?? p.startMs,
   })))), [lines, parts])
@@ -266,15 +286,7 @@ function Preview({ view, open, notch = false, onHeight }: { view: WidgetView; op
       })
     })
   }
-  const note = view.note
-  const empty = failed ? t("Couldn't load the transcript. Open Yogurt to try again.") : view.transcriptionManual ? t('You can transcribe this call when you are ready.') : view.transcriptionDeferred ? t('Yogurt will transcribe this call after you stop recording.') : t('Listening for speech…')
-  const permission = widgetSettings(note)
-  return <div data-testid="widget-preview" className="widget-preview" dir={notch ? 'ltr' : undefined} role="region" aria-label={t('Transcript')} inert={!open} aria-hidden={!open}>
-    {!notch && <MicFeedback state={view.micState} />}
-    {!notch && note && <div className="widget-preview-warning" role="status">
-      <p data-testid="widget-note" data-tone={note.tone}><TriangleAlert data-testid="widget-warning" size={14} aria-hidden="true" />{note.text}</p>
-      {permission && <button className="workspace-button widget-settings" onClick={() => { void window.yogurt.permissions.open(permission) }}>{t('Open Settings')}</button>}
-    </div>}
+  return <>
     <ScrollFade>
     <div ref={scroll} data-testid="widget-preview-text" className="widget-preview-conversation" role="log" aria-live="off" aria-label={t('Transcript')}
       onWheel={manual} onTouchStart={manual} onPointerDown={manual} onKeyDown={manual} onScroll={e => {
@@ -284,7 +296,7 @@ function Preview({ view, open, notch = false, onHeight }: { view: WidgetView; op
       setBehind(!stick.current)
     }}>
       <div ref={content}>
-      {!loaded ? <Loading layout="transcript" testId="widget-preview-loading" /> : !grouped.length && <p className="widget-preview-empty">{empty}</p>}
+      {!loaded ? <Loading layout="transcript" testId="widget-preview-loading" /> : !grouped.length && <p className="widget-preview-empty">{failed ? t("Couldn't load the transcript. Open Yogurt to try again.") : t('Listening for speech…')}</p>}
       {grouped.map((turn, i) => {
         if (notch && i < grouped.length - 2) return null
         const first = turn[0], me = isMine(first)
@@ -301,5 +313,5 @@ function Preview({ view, open, notch = false, onHeight }: { view: WidgetView; op
     </div>
     </ScrollFade>
     {behind && <button data-testid="widget-preview-latest" className="workspace-button widget-preview-latest" onClick={latest}><ArrowDown size={12} aria-hidden="true" />{t('Latest')}</button>}
-  </div>
+  </>
 }

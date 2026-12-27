@@ -4,7 +4,7 @@ import { hookSearch } from '../src/main/searchIpc'
 import * as peopleStore from '../src/main/people'
 
 const handlers = new Map<string, (...args: unknown[]) => unknown>()
-vi.mock('electron', () => ({ default: {}, app: { getLocale: () => 'en-US' },
+vi.mock('electron', () => ({ default: {}, app: { getLocale: () => 'en-US', getSystemLocale: () => 'en-US@rg=dezzzz' },
   ipcMain: { handle: (channel: string, handler: (...args: unknown[]) => unknown) => handlers.set(channel, handler) },
 }))
 const call = (channel: string, ...args: unknown[]) => handlers.get(channel)!({}, ...args)
@@ -15,22 +15,49 @@ const make = (startedAt: number) => store.createMeeting({ title: `Sample meeting
 beforeEach(() => { store = openStore(':memory:'); hookSearch(store) })
 afterEach(() => { store.close(); vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.useRealTimers() })
 
+it('narrows to the week of the region, whatever the language of the search, in the palette and the full search', async () => {
+  vi.useFakeTimers({ toFake: ['Date'], now: new Date(2026, 10, 4, 15) })
+  // in Germany last week was Monday 26 October to Sunday 1 November
+  const [, monday, sunday] = [new Date(2026, 9, 25, 12), new Date(2026, 9, 26, 12), new Date(2026, 10, 1, 12), new Date(2026, 10, 2, 12)].map(d => make(d.getTime()))
+  const lastWeek = [sunday, monday].map(m => ({ meetingId: m.id }))
+  for (const q of ['last week', 'la semana pasada', 'sample letzte Woche', 'vorige week']) {
+    expect(await call('search:query', q), q).toMatchObject(lastWeek)
+    expect(call('search:page', { text: q }), q).toMatchObject({ total: 2, results: lastWeek })
+  }
+})
+
 it('returns three recent cards without scanning attendees, with folder scope and trash respected', async () => {
   const folder = store.createFolder('Sample folder', { color: 'teal', icon: 'folder' })
   const meetings = Array.from({ length: 6 }, (_, i) => make(i))
   store.trashMeeting(meetings[5].id)
   store.addToFolder(folder.id, meetings[0].id)
-  store.setNotes(meetings[0].id, { mine: 'Sample preview' })
+  store.setNotes(meetings[0].id, { mine: 'Private prep' })
   const people = vi.spyOn(peopleStore, 'searchPeopleIndex')
   const search = vi.spyOn(store, 'search')
   for (const q of ['', '   ']) {
     expect(await call('search:query', q, undefined, [])).toMatchObject([4, 3, 2].map(i => ({ meetingId: meetings[i].id, parts: [] })))
   }
+  expect(await call('search:query', '', folder.id)).toMatchObject([{ meetingId: meetings[0].id, preview: '' }])
+  store.setNotes(meetings[0].id, { enhanced: 'Sample preview' })
   expect(await call('search:query', '', folder.id)).toEqual([expect.objectContaining({ meetingId: meetings[0].id,
     attendees: [person], preview: 'Sample preview', folder: expect.objectContaining({ id: folder.id, color: 'teal' }), parts: [] })])
   expect(await call('search:query', '', 'missing')).toEqual([])
   expect(people).not.toHaveBeenCalled()
   expect(search).not.toHaveBeenCalled()
+})
+
+it('keeps all folder labels on filtered pages and the scoped folder on palette results', async () => {
+  const meeting = make(1)
+  const folders = ['Accounts', 'Projects', 'Sales'].map(name => {
+    const { id, icon, color } = store.createFolder(name, { icon: 'star', color: 'teal' })
+    store.addToFolder(id, meeting.id)
+    return { id, name, icon, color }
+  })
+  const sales = folders[2]
+  expect(call('search:page', { text: 'sample', folders: [sales.id] })).toMatchObject({
+    total: 1, results: [{ meetingId: meeting.id, folders }],
+  })
+  expect(await call('search:query', 'sample', sales.id)).toMatchObject([{ meetingId: meeting.id, folder: sales }])
 })
 
 it('keeps typed and explicit person searches and validates untrusted filters', async () => {
@@ -93,6 +120,27 @@ it('caps the palette at five while the full search counts every match and hydrat
       if (slice.length) expect(cards.mock.lastCall?.[0].ids).toEqual(slice)
     }
   }
+})
+
+it('uses title-word prefixes for short palette queries before the limit, then admits content at three characters', async () => {
+  const title = make(1)
+  store.updateMeeting(title.id, { title: 'Quarterly assessment' })
+  const bodies = Array.from({ length: 7 }, (_, i) => make(i + 2))
+  for (const meeting of bodies) store.setNotes(meeting.id, { mine: 'Assess the launch' })
+  const transcript = make(10)
+  store.addSegments([{ meetingId: transcript.id, track: 'them', startMs: 0, endMs: 1, text: 'Assess the launch', speaker: null }])
+  const joining = make(11)
+  store.updateMeeting(joining.id, { title: 'A review as planned' })
+  for (const query of ['a', 'as', ' AS ']) {
+    expect(await call('search:query', query)).toMatchObject([{ meetingId: title.id, confident: true, parts: [] }])
+  }
+  expect((await call('search:query', 'ass') as { meetingId: string }[]).map(hit => hit.meetingId))
+    .toEqual([title.id, transcript.id, bodies[6].id, bodies[5].id, bodies[4].id])
+  const folder = store.createFolder('Scoped')
+  store.addToFolder(folder.id, transcript.id)
+  expect(await call('search:query', 'as', folder.id)).toEqual([])
+  expect(await call('search:query', 'ass', folder.id)).toMatchObject([{ meetingId: transcript.id }])
+  expect(call('search:page', { text: 'as' })).toMatchObject({ total: 10 })
 })
 
 it('combines people, company, folder, date and field before ranking and names the matching passage', () => {
@@ -161,6 +209,22 @@ it.each(['', 'cobalt'])('requires all picked people, agrees with the palette and
   expect(call('search:page', { ...request, people: [], companies: ['alpha.example'] })).toMatchObject({ total: 2, results: [both, one].map(m => ({ meetingId: m.id })) })
   // The empty-query fast path also unions folders without counting a meeting twice.
   expect(call('search:page', { text: '', folders: [first.id, second.id] })).toMatchObject({ total: 4 })
+})
+
+it('counts meetings for people at personal mail providers without offering those domains as companies', () => {
+  const guest = { name: 'Guest One', email: 'one@GmAiL.com' }
+  const other = { name: 'Guest Two', email: 'two@Mail.Yahoo.Co.Uk' }
+  const work = { name: 'Guest Three', email: 'three@studio.example' }
+  const meetings = [[guest], [guest, other], [guest, work], [work]]
+  meetings.forEach((attendees, i) => store.updateMeeting(make(i).id, { attendees }))
+  expect(call('search:companies')).toEqual([{ domain: 'studio.example', count: 2 }])
+  const person = { ...guest, email: 'one@gmail.com' }
+  expect(call('search:people-with-counts')).toContainEqual({ ...person, count: 3 })
+  expect(call('search:page', { text: '', people: [person] })).toMatchObject({ total: 3 })
+  expect(call('search:page', { text: '', companies: ['studio.example'] })).toMatchObject({ total: 2 })
+  for (const domain of ['gmail.com', 'mail.yahoo.co.uk']) {
+    expect(call('search:page', { text: '', companies: [domain] })).toEqual({ total: 0, results: [] })
+  }
 })
 
 it('orders company domains by distinct live meetings, then alphabetically', () => {

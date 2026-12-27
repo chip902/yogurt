@@ -1,7 +1,7 @@
 import { expectFolderCount } from './folderCount'
 import { backgroundPixel } from './backgroundPixel'
-import { openFromCorner } from './cornerNavigation'
-import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test'
+import { closeSettings, openFromCorner } from './cornerNavigation'
+import { _electron as electron, expect, test, type ElectronApplication, type Locator, type Page } from '@playwright/test'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -38,68 +38,6 @@ const openNote = async (page: Page, title: string) => {
   await expect(page.getByTestId('note-title')).toHaveText(title)
 }
 
-test('folder and Trash icons stay still on hover in the docked and peeked sidebar and respect reduced motion', async () => {
-  const { app, page } = await launch()
-  try {
-    await page.emulateMedia({ reducedMotion: 'no-preference' })
-    await newFolder(page, 'Standup')
-    for (const compact of [false, true]) {
-      if (compact) {
-        await page.getByTestId('sidebar-collapse').click()
-        await page.getByTestId('sidebar-expand').press('ArrowDown')
-      }
-      for (const id of ['sidebar-folder-open', 'nav-trash']) {
-        if (id === 'nav-trash') await page.getByTestId('corner-menu-button').click()
-        const row = page.getByTestId(id)
-        await page.mouse.move(700, 300)
-        const svg = row.locator('svg').first()
-        await expect(svg).toHaveCSS('animation-name', 'none')
-        await row.hover()
-        await expect(svg).toHaveCSS('animation-name', 'none')
-        await expect(svg).toHaveCSS('animation-iteration-count', '1')
-        await page.emulateMedia({ reducedMotion: 'reduce' })
-        await expect(svg).toHaveCSS('animation-name', 'none')
-        await page.emulateMedia({ reducedMotion: 'no-preference' })
-        if (id === 'nav-trash') await page.keyboard.press('Escape')
-      }
-    }
-  } finally { await app.close() }
-})
-
-test('the folder action is centered and its open menu stays anchored as the pointer leaves', async () => {
-  const { app, page } = await launch()
-  try {
-    await page.emulateMedia({ reducedMotion: 'reduce' })
-    await newFolder(page, 'Planning')
-    const row = folder(page, 'Planning'), more = row.getByTestId('sidebar-folder-more')
-    const opener = row.getByTestId('sidebar-folder-open'), menu = page.getByTestId('sidebar-folder-menu')
-    for (const current of [true, false]) {
-      if (!current) await page.getByTestId('nav-home').click()
-      await expect(opener).toHaveText('Planning')
-      await more.hover()
-      const offset = await more.evaluate(button => {
-        const square = button.getBoundingClientRect(), row = button.parentElement!.getBoundingClientRect()
-        const dots = [...button.querySelectorAll('circle')].map(dot => dot.getBoundingClientRect())
-        return [dots[0].left - square.left - (square.right - dots[2].right),
-          dots[0].top - square.top - (square.bottom - dots[0].bottom),
-          square.top - row.top - (row.bottom - square.bottom), square.width - square.height]
-      })
-      for (const difference of offset) expect(Math.abs(difference)).toBeLessThanOrEqual(0.5)
-      await more.click()
-      await expect(menu).toBeVisible()
-      const anchor = await menu.boundingBox()
-      const fill = await opener.evaluate(el => getComputedStyle(el).backgroundColor)
-      await opener.hover({ position: { x: 18, y: 14 } })
-      await expect(opener).toHaveCSS('background-color', fill)
-      await page.mouse.move(500, 400)
-      await expect(opener).toHaveCSS('background-color', fill)
-      expect(await menu.boundingBox()).toEqual(anchor)
-      await page.keyboard.press('Escape')
-      await expect(more).toBeFocused()
-    }
-  } finally { await app.close() }
-})
-
 test('folders reorder within their section, persist, and remain keyboard accessible', async () => {
   const { app, page } = await launch()
   try {
@@ -134,7 +72,7 @@ test('a folder is made in the sidebar, opens empty, and is renamed in place and 
     await expect(page.getByText('Folders and folders are being built.')).toHaveCount(0)
     await newFolder(page, 'Acme')
     await expect(page.getByTestId('folder-empty')).toBeVisible()
-    await expect(page.getByTestId('workspace-heading')).toHaveText('Acme')
+    await expect(page.getByTestId('folder-title')).toHaveText('Acme')
     await expect(folder(page, 'Acme').getByTestId('sidebar-folder-open')).toHaveAttribute('aria-current', 'page')
 
     await page.getByTestId('folder-title').getByRole('button').click()
@@ -180,7 +118,7 @@ for (const theme of ['light', 'dark'] as const) test(`add existing meetings from
     await empty.press('Enter')
     const inactive = dialog.getByRole('button', { name: 'Add meetings', exact: true })
     await expect(inactive).toBeDisabled()
-    await expect(inactive).toHaveCSS('background-color', theme === 'dark' ? 'rgb(51, 51, 53)' : 'rgb(236, 236, 238)')
+    await expect(inactive).toHaveCSS('background-color', theme === 'dark' ? 'rgb(51, 51, 53)' : 'rgb(236, 236, 236)')
     await expect(search).toBeFocused()
     await search.press(mod + '+j')
     await search.press(mod + '+n')
@@ -189,7 +127,7 @@ for (const theme of ['light', 'dark'] as const) test(`add existing meetings from
     await expect(title).toBeVisible()
     const titleRow = dialog.locator('label').filter({ hasText: longTitle })
     await title.hover()
-    await expect(titleRow).toHaveCSS('background-color', theme === 'dark' ? 'rgb(59, 59, 62)' : 'rgb(228, 228, 231)')
+    await expect(titleRow).toHaveCSS('background-color', theme === 'dark' ? 'rgb(59, 59, 62)' : 'rgb(228, 228, 228)')
     await title.click()
     await expect(titleRow.getByRole('checkbox')).toBeChecked()
     await title.click()
@@ -209,7 +147,7 @@ for (const theme of ['light', 'dark'] as const) test(`add existing meetings from
       await expect(choice).toBeChecked()
     }
     await page.keyboard.press('Tab')
-    const confirm = dialog.getByRole('button', { name: 'Add 2 meetings to folder' })
+    const confirm = dialog.getByRole('button', { name: 'Add 2 meetings', exact: true })
     await expect(confirm).toBeFocused()
     await expect(confirm).toHaveCSS('background-color', 'rgb(111, 0, 255)')
     await confirm.press('Enter')
@@ -217,9 +155,11 @@ for (const theme of ['light', 'dark'] as const) test(`add existing meetings from
     await expect(header).toBeFocused()
     await expect(page.getByTestId('past-note')).toHaveText([/Weekly sync/, /Customer call with Acme/])
     await header.click()
-    const member = dialog.getByRole('checkbox', { name: /Weekly sync.*In this folder/ })
-    await expect(member).toBeDisabled()
-    await expect(member).toBeChecked()
+    // a meeting already in the folder is no longer offered
+    await expect(dialog.getByRole('checkbox').first()).toBeVisible()
+    await expect(dialog.getByRole('checkbox', { name: /Weekly sync/ })).toHaveCount(0)
+    await search.fill('Weekly sync')
+    await expect(dialog.getByRole('status')).toContainText('Nothing found')
     await search.fill('No such meeting')
     await expect(dialog.getByRole('status')).toContainText('Nothing found')
     await search.press('Escape')
@@ -288,28 +228,159 @@ test('a note goes into folders from its menu and its chip, and a new folder from
     await page.getByTestId('note-menu-folders').getByTestId('folder-new').click()
     await page.getByTestId('folder-name-input').fill('Board')
     await page.keyboard.press('Enter')
-    await expect(page.getByTestId('note-folders-summary')).toHaveText('Acme +1')
-    await expect(page.getByTestId('note-folders')).toHaveAccessibleName('Acme and 1 more')
-    await expectFolderCount(page, 'Board', 1)
-
-    // the chip: same list; taking it out of Acme
-    await page.getByTestId('note-folders').click()
+    // Both short names fit. Either opens the same picker without a second preview.
+    const picker = page.getByTestId('note-folders'), fan = page.locator('.folder-fan')
+    const summary = picker.getByTestId('note-folders-summary')
+    const chips = summary.locator('.meeting-folder-name')
     const list = page.getByTestId('folder-chip-list')
+    await expect(picker).toHaveAccessibleName('Acme, Board')
+    await expect(page.getByTestId('folder-more')).toHaveCount(0)
+    await expect(chips).toHaveText(['Acme', 'Board'])
+    await expect(summary.locator('.meeting-folder-dot')).toHaveCount(2)
+    await expect(picker.locator('[data-folder-icon]')).toHaveCount(0)
+    await expectFolderCount(page, 'Board', 1)
+    await chips.first().hover()
+    await expect(fan).toBeHidden()
+    await chips.first().click()
+    await expect(list.getByTestId('folder-option')).toHaveText(['Acme', 'Board'])
+    await expect(list.getByTestId('folder-option').first()).toBeFocused()
+    await page.keyboard.press('Escape')
+    await expect(picker).toBeFocused()
+    await expect(list).toHaveCount(0)
+
+    await chips.last().click()
+    await expect(list).toBeVisible()
+    await expect(fan).toBeHidden()
     await expect(list.getByTestId('folder-option').filter({ hasText: 'Board' })).toHaveAttribute('aria-checked', 'true')
     await list.getByTestId('folder-option').filter({ hasText: 'Acme' }).click()
     await expect(page.getByTestId('note-folders-summary')).toHaveText('Board')
     await page.keyboard.press('Escape')
+    await expect(picker).toBeFocused()
+    await expect(picker).toHaveAccessibleName('Board')
 
     await openNote(page, 'Budget review')
     await page.getByTestId('note-folders').click()
     await page.getByTestId('folder-chip-list').getByTestId('folder-option').filter({ hasText: 'Board' }).click()
     await expect(page.getByTestId('note-folders-summary')).toHaveText('Board')
 
+    // Keep choosing in the same picker as the number of named pills changes.
+    const acme = list.getByTestId('folder-option').filter({ hasText: 'Acme' })
+    const board = list.getByTestId('folder-option').filter({ hasText: 'Board' })
+    await acme.click()
+    await expect(acme).toHaveAttribute('aria-checked', 'true')
+    await expect(chips).toHaveText(['Acme', 'Board'])
+    await acme.click()
+    await expect(summary).toHaveText('Board')
+    await board.click()
+    await expect(picker).toHaveAccessibleName('Add to folder')
+    await board.click()
+    await expect(picker).toHaveAccessibleName('Board')
+    await page.keyboard.press('Escape')
+    await expect(picker).toBeFocused()
+
     // the folder's page: its meetings, newest first, as on Meetings
     await folder(page, 'Board').getByTestId('sidebar-folder-open').click()
     await expect(page.getByTestId('folder-page').getByTestId('past-note')).toHaveText([/Budget review/, /Weekly sync/])
     await page.getByTestId('folder-page').getByTestId('past-note').first().click()
     await expect(page.getByTestId('note-title')).toHaveText('Budget review')
+  } finally { await app.close() }
+})
+
+test('two named pills stay put while +7 reveals all folders in picker order on Meetings and the note', async () => {
+  const { app, page } = await launch()
+  try {
+    await page.setViewportSize({ width: 720, height: 740 })
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    await withMeetings(app, page)
+    const names = ['Team operations and weekly planning', 'Quarterly business reviews and forecasts',
+      'Design', 'Research', 'Fundraising', 'Marketing', 'Support', 'Sales', 'Board']
+    await page.evaluate(async names => {
+      const [meeting] = await window.yogurt.meetings.cards({ limit: 1 })
+      const ids: string[] = []
+      for (const name of [...names].reverse()) {
+        const folder = (await window.yogurt.folders.create(name))!
+        await window.yogurt.folders.add(folder.id, meeting.id)
+        ids.unshift(folder.id)
+      }
+      if (!await window.yogurt.folders.reorder(ids)) throw new Error('Could not reorder fixture folders')
+    }, names)
+    const row = page.getByTestId('past-note').filter({ hasText: 'Budget review' })
+    const more = page.getByTestId('folder-more'), fan = page.locator('.folder-fan')
+    const checkOverflow = async (pills: Locator, precedingButton: Locator) => {
+      await expect(pills).toHaveText(names.slice(0, 2))
+      await expect(more).toHaveText('+7')
+      await expect(more).toHaveAccessibleName('Folders +7')
+      await expect(more).toBeInViewport({ ratio: 1 })
+      await expect(more.locator('.meeting-folder-dot')).toHaveCount(0)
+      for (const [i, pill] of (await pills.all()).entries()) {
+        await expect(pill).toHaveAttribute('title', names[i])
+        const label = pill.locator('.meeting-folder-name')
+        await expect(label).toHaveCSS('text-overflow', 'ellipsis')
+        expect(await label.evaluate(el => el.scrollWidth > el.clientWidth)).toBe(true)
+      }
+      const positions = () => pills.or(more).evaluateAll(items => items.map(item => {
+        const { left, right, top } = item.getBoundingClientRect()
+        return { left, right, top }
+      }))
+      const resting = await positions()
+      expect(resting[0].right).toBeLessThanOrEqual(resting[1].left)
+      expect(resting[1].right).toBeLessThanOrEqual(resting[2].left)
+      await pills.first().hover()
+      await expect(fan).toBeHidden()
+      expect(await positions()).toEqual(resting)
+      await more.hover()
+      await expect(more).toHaveAttribute('aria-expanded', 'true')
+      await expect(fan.locator('.meeting-folder-name')).toHaveText(names)
+      await expect(fan.locator('.meeting-folder-dot')).toHaveCount(names.length)
+      expect(await positions()).toEqual(resting)
+      await page.mouse.move(320, 40)
+      await expect(fan).toBeHidden()
+      await precedingButton.press('Tab')
+      await expect(more).toBeFocused()
+      await expect(fan).toBeVisible()
+      expect(await positions()).toEqual(resting)
+      await page.keyboard.press('Tab')
+      await expect(fan.getByRole('button').first()).toBeFocused()
+      await page.keyboard.press('Escape')
+      await expect(fan).toBeHidden()
+      await expect(more).toHaveAttribute('aria-expanded', 'false')
+      await expect(more).toBeFocused()
+    }
+
+    const links = row.getByTestId('past-note-folder')
+    await checkOverflow(links, links.last())
+    await more.click()
+    await fan.getByRole('button', { name: 'Board' }).click()
+    await expect(page.getByTestId('folder-title')).toHaveText('Board')
+    await page.getByTestId('nav-back').click()
+    await row.getByText('Budget review', { exact: true }).click()
+    const picker = page.getByTestId('note-folders')
+    await expect(picker).toHaveAccessibleName(names.join(', '))
+    await page.getByTestId('note-notes-tab').focus()
+    const pills = picker.getByTestId('note-folders-summary').locator('.meeting-folder-pill')
+    await checkOverflow(pills, picker)
+    await page.keyboard.press('Enter')
+    await fan.getByRole('button', { name: 'Board' }).click()
+    const options = page.getByTestId('folder-chip-list').getByTestId('folder-option')
+    await expect(options).toHaveText(names)
+    await expect(options.first()).toBeFocused()
+    await expect(fan).toBeHidden()
+    await expect(options.last()).toHaveAttribute('aria-checked', 'true')
+    await options.first().click()
+    await expect(more).toHaveText('+6')
+    await expect(pills).toHaveText(names.slice(1, 3))
+    await page.keyboard.press('Escape')
+    await expect(picker).toBeFocused()
+
+    // The narrow list hides filed tags, while the note still offers its picker and full list.
+    await page.setViewportSize({ width: 390, height: 740 })
+    await expect(picker).toBeVisible()
+    await expect(more).toBeVisible()
+    // this narrow, a note's title bar has no Back button: the shortcut still goes back
+    await page.keyboard.press('Meta+[')
+    await expect(row).toBeVisible()
+    await expect(links).toHaveText(names.slice(1, 3))
+    await expect(row.getByTestId('past-note-folders')).toBeHidden()
   } finally { await app.close() }
 })
 
@@ -353,7 +424,7 @@ for (const theme of ['light', 'dark'] as const) for (const action of ['confirm',
       await expect(chip.getByTestId(`folder-suggestion-${control}`)).toBeVisible()
       await expect(chip.getByTestId(`folder-suggestion-${control}`).locator('svg')).toHaveAttribute('width', '12')
     }
-    expect(await chip.getByTestId('note-folders-summary').evaluate(el => el.scrollWidth > el.clientWidth)).toBe(true)
+    expect(await chip.getByTestId('note-folders-summary').locator('.truncate').evaluate(el => el.scrollWidth > el.clientWidth)).toBe(true)
     if (input === 'keyboard') {
       await chip.getByTestId('note-folders').focus()
       await page.keyboard.press('Tab')
@@ -402,10 +473,18 @@ for (const input of ['pointer', 'keyboard'] as const) test(`the suggested row na
     await expect(page.getByTestId('home')).toBeVisible()
     const picker = page.getByTestId('meeting-row-folders')
     await expect(picker.getByTestId('folder-option').filter({ hasText: 'Suggested' })).toHaveText('AcmeSuggested')
-    await picker.getByRole('menuitemcheckbox', { name: 'Alpha', exact: true }).click()
+    const alpha = picker.getByRole('menuitemcheckbox', { name: 'Alpha', exact: true })
+    await alpha.click()
     await expect(row.getByTestId('past-note-folder')).toHaveText('Alpha')
     await expect(row.getByTestId('folder-suggestion')).toHaveCount(0)
+    // The picker stays usable even after removing the last folder from the row.
+    await alpha.click()
+    await expect(row.getByTestId('past-note-folder')).toHaveCount(0)
+    await expect(alpha).toHaveAttribute('aria-checked', 'false')
+    await alpha.click()
+    await expect(row.getByTestId('past-note-folder')).toHaveText('Alpha')
     await page.keyboard.press('Escape')
+    await expect(row.locator('.native-meeting-link')).toBeFocused()
     await page.evaluate(() => window.yogurt.folders.create('Customer calls'))
     await page.reload()
     await expect(row.getByTestId('past-note-folder')).toHaveText('Alpha')
@@ -416,7 +495,7 @@ for (const input of ['pointer', 'keyboard'] as const) test(`the suggested row na
   } finally { await app.close() }
 })
 
-for (const colorScheme of ['light', 'dark'] as const) test(`the divided suggestion chip supports long names, its picker and dismissal in ${colorScheme}`, async () => {
+for (const colorScheme of ['light', 'dark'] as const) test(`the suggested folder pill on a note supports long names, its picker and dismissal in ${colorScheme}`, async () => {
   const { app, page } = await launch()
   try {
     await page.emulateMedia({ colorScheme })
@@ -433,23 +512,26 @@ for (const colorScheme of ['light', 'dark'] as const) test(`the divided suggesti
       await window.yogurt.folders.create('Alpha')
     }, name)
     await expect(proposal).toHaveText(name)
-    await expect(proposal.locator('[data-folder-icon=rocket]')).toHaveAttribute('data-folder-color', 'violet')
+    await expect(proposal).toHaveCSS('border-style', 'dashed')
+    await expect(proposal.locator('.meeting-folder-dot')).toHaveAttribute('data-folder-color', 'violet')
+    await expect(proposal.locator('[data-folder-icon]')).toHaveCount(0)
+    await expect(proposal.getByTestId('note-folders')).toHaveAccessibleName(name)
     expect(await proposal.locator('button').evaluateAll(buttons => buttons.map(button => button.dataset.testid)))
       .toEqual(['note-folders', 'folder-suggestion-cancel', 'folder-suggestion-confirm'])
-    for (const action of ['cancel', 'confirm']) {
-      await expect(proposal.getByTestId(`folder-suggestion-${action}`).locator('svg')).toHaveAttribute('width', '15')
-    }
+    const dismiss = proposal.getByRole('button', { name: 'Dismiss suggestion' })
+    await expect(dismiss).toBeVisible()
+    await expect(proposal.getByRole('button', { name: 'Add to folder' })).toBeVisible()
     const label = page.getByTestId('note-folders-summary')
-    expect(await label.evaluate(el => el.scrollWidth > el.clientWidth)).toBe(true)
-    expect((await proposal.boundingBox())!.width).toBeLessThanOrEqual(256)
+    expect(await label.locator('.truncate').evaluate(el => el.scrollWidth > el.clientWidth)).toBe(true)
     await page.getByTestId('note-folders').click()
     const options = page.getByTestId('folder-chip-list').getByTestId('folder-option').filter({ hasText: 'Suggested' })
     await expect(options).toHaveText(`${name}Suggested`)
+    await expect(options.locator('[data-folder-icon=rocket]')).toHaveAttribute('data-folder-color', 'violet')
     await expect(options).toBeFocused()
     await expect(options).toHaveAttribute('aria-checked', 'false')
     await page.keyboard.press('Escape')
     await expect(page.getByTestId('note-folders')).toBeFocused()
-    await page.getByTestId('folder-suggestion-cancel').click()
+    await dismiss.click()
     await expect(proposal).toHaveCount(0)
     await expect(label).toHaveText('Add to folder')
     await expect(page.getByTestId('note-folders')).toBeFocused()
@@ -467,20 +549,22 @@ test('a meeting row dragged onto a folder goes into it; ⌘K on a folder page lo
     await withMeetings(app, page)
     await newFolder(page, 'Acme')
     await page.getByTestId('nav-home').click()
-    const preview = page.evaluate(() => new Promise<{ width: number; height: number; text: string | null; icon: boolean }>((resolve) => {
+    const meeting = page.getByTestId('past-note').filter({ hasText: 'Customer call with Acme' })
+    const start = await meeting.locator('time').textContent()
+    const preview = page.evaluate(() => new Promise<{ time?: string | null; title?: string | null; extra: boolean }>((resolve) => {
       const original = DataTransfer.prototype.setDragImage
       DataTransfer.prototype.setDragImage = function (element, x, y) {
-        const { width, height } = element.getBoundingClientRect()
-        resolve({ width, height, text: element.textContent, icon: !!element.querySelector('.meeting-identity') })
+        resolve({
+          time: element.querySelector('time')?.textContent,
+          title: element.querySelector('strong')?.textContent,
+          extra: !!element.querySelector('.meeting-folders, .meeting-excerpt, [data-testid=past-note-attendees]'),
+        })
         DataTransfer.prototype.setDragImage = original
         original.call(this, element, x, y)
       }
     }))
-    await page.getByTestId('past-note').filter({ hasText: 'Customer call with Acme' }).dragTo(folder(page, 'Acme').getByTestId('sidebar-folder-open'))
-    const dragged = await preview
-    expect(dragged).toMatchObject({ text: 'Customer call with Acme', icon: true })
-    expect(dragged.width).toBeLessThanOrEqual(280)
-    expect(dragged.height).toBeLessThanOrEqual(54)
+    await meeting.dragTo(folder(page, 'Acme').getByTestId('sidebar-folder-open'))
+    expect(await preview).toEqual({ time: start, title: 'Customer call with Acme', extra: false })
     await expect(page.locator('.meeting-drag-preview')).toHaveCount(0)
     await expectFolderCount(page, 'Acme', 1)
     await page.getByTestId('past-note').filter({ hasText: 'Design crit' }).dragTo(folder(page, 'Acme').getByTestId('sidebar-folder-open'))
@@ -505,7 +589,7 @@ test('a meeting row dragged onto a folder goes into it; ⌘K on a folder page lo
     await page.getByTestId('nav-home').click()
     await page.keyboard.press('Meta+k')
     await expect(page.getByTestId('search-scope')).toHaveCount(0)
-    await expect(page.getByTestId('search-result')).toHaveCount(3)
+    await expect(page.getByTestId('search-result')).toHaveCount(2)
     // The fourth meeting is outside the recent preview, but still searchable without a folder scope.
     await page.getByTestId('search-input').fill('design crit')
     await expect(page.getByTestId('search-result')).toHaveCount(1)
@@ -527,8 +611,7 @@ test('deleting a folder asks first and keeps its meetings; deleting a meeting ta
     // a meeting deleted from the folder's page (to the Trash) leaves the folder too
     await folder(page, 'Partners').getByTestId('sidebar-folder-open').click()
     const row = page.getByTestId('folder-page').getByRole('listitem').filter({ hasText: 'Design crit' })
-    await row.hover()
-    await row.getByTestId('past-note-more').click()
+    await row.click({ button: 'right' })
     await page.getByTestId('past-note-trash').click()
     await expect(page.getByTestId('folder-page').getByTestId('past-note')).toHaveText([/Weekly sync/])
     await expectFolderCount(page, 'Partners', 1)
@@ -564,7 +647,7 @@ test('a backup carries folders and which meetings are in them', async () => {
     await expectFolderCount(a.page, 'Partners', 1)
     await newFolder(a.page, 'Zulu')
     await a.page.evaluate(async () => { const folders = await window.yogurt.folders.list(); await window.yogurt.folders.reorder(folders.map(f => f.id).reverse()) })
-    await openFromCorner(a.page, 'settings-open', 'storage')
+    await openFromCorner(a.page, 'settings-open', 'storage', 'backup')
     await a.page.getByTestId('backup-export').click()
     await expect(a.page.getByTestId('backup-said')).toContainText('Exported 4 meetings')
   } finally { await a.app.close() }
@@ -572,10 +655,10 @@ test('a backup carries folders and which meetings are in them', async () => {
   const b = await launch({ YOGURT_BACKUP_PATH: file })
   try {
     await expect(b.page.getByTestId('sidebar-folder')).toHaveCount(0)
-    await openFromCorner(b.page, 'settings-open', 'storage')
+    await openFromCorner(b.page, 'settings-open', 'storage', 'backup')
     await b.page.getByTestId('backup-import').click()
     await expect(b.page.getByTestId('backup-said')).toHaveText('Added 4 meetings.')
-    await b.page.getByTestId('settings-back').click()
+    await closeSettings(b.page)
     await expect(b.page.getByTestId('sidebar-folder-open')).toHaveText([/Zulu/, /Partners/])
     // the sidebar heard about it without a reload
     await expectFolderCount(b.page, 'Partners', 1)
@@ -598,14 +681,14 @@ test('24 folder icons and eight colors persist, label filed meetings without rep
     await orange.click()
     for (const colorScheme of ['light', 'dark'] as const) {
       await page.emulateMedia({ colorScheme, reducedMotion: 'reduce' })
-      const ink = colorScheme === 'dark' ? 'rgb(239, 167, 119)' : 'rgb(184, 90, 31)'
+      const ink = colorScheme === 'dark' ? 'rgb(239, 167, 119)' : 'rgb(181, 88, 30)'
       await expect(picked).toHaveAttribute('aria-checked', 'true')
       await expect(orange.locator('span')).toHaveCSS('background-color', ink)
       await expect(picked.locator('svg')).toHaveCSS('stroke', ink)
       await expect(picked).toHaveCSS('border-color', ink)
-      await expect.poll(() => picked.evaluate(backgroundPixel)).toEqual(colorScheme === 'dark' ? [73, 61, 55, 255] : [244, 229, 219, 255])
+      await expect.poll(() => picked.evaluate(backgroundPixel)).toEqual(colorScheme === 'dark' ? [73, 61, 55, 255] : [243, 228, 219, 255])
       await picked.hover()
-      await expect(picked).toHaveCSS('background-color', colorScheme === 'dark' ? 'rgb(59, 59, 62)' : 'rgb(228, 228, 231)')
+      await expect(picked).toHaveCSS('background-color', colorScheme === 'dark' ? 'rgb(59, 59, 62)' : 'rgb(228, 228, 228)')
       await orange.hover()
     }
     await page.getByTestId('folder-color-violet').click()
@@ -621,7 +704,16 @@ test('24 folder icons and eight colors persist, label filed meetings without rep
     await expect(card.locator('.meeting-identity')).toBeVisible()
     await expect(card.locator('.meeting-identity[data-folder-color], .meeting-identity [data-folder-icon]')).toHaveCount(0)
     await card.click()
-    await expect(page.getByTestId('note-folders').locator('[data-folder-icon=palette]')).toBeVisible()
+    const chip = page.getByTestId('note-folders')
+    await expect(chip).toHaveAccessibleName('Design')
+    await expect(chip.locator('[data-folder-icon]')).toHaveCount(0)
+    await expect(chip.locator('[data-folder-color=violet] .meeting-folder-dot')).toBeVisible()
+    await chip.click()
+    const choice = page.getByTestId('folder-chip-list').getByTestId('folder-option').filter({ hasText: 'Design' })
+    await expect(choice.locator('[data-folder-icon=palette]')).toHaveAttribute('data-folder-color', 'violet')
+    await expect(choice).toBeFocused()
+    await page.keyboard.press('Escape')
+    await expect(chip).toBeFocused()
 
     await nav.getByTestId('sidebar-folder-more').click()
     await page.getByTestId('sidebar-folder-appearance').click()

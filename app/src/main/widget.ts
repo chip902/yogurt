@@ -1,3 +1,4 @@
+import { newWindow } from './windows'
 import { isDeepStrictEqual } from 'node:util'
 import { recordingSpeech, silentSpeech } from '../shared/speechWave'
 import { BrowserWindow, ipcMain, Notification, screen } from 'electron'
@@ -8,6 +9,7 @@ import { onRecordingEvent, recordingFinished } from './capture'
 import { onMeetingChange, onMeetingStart, onMeetingStop, stopSavePending } from './meeting'
 import { micIsOff, type RecordingIndicator } from '../shared/types'
 import { floatingType, floatOverFullScreen } from './float'
+import { keepPanelStill, preventPanelActivation } from './notificationBridge'
 import { isFake } from './paths'
 import { t, onLanguage } from '../shared/i18n'
 import { MAX_WIDGET_SURFACE, notchLayout, type DisplayNotch, widgetLayout, widgetDragLayout, widgetRestLayout, widgetSizedPill, widgetContains, type WidgetSurface, type WidgetLayout } from '../shared/widgetMorph'
@@ -37,7 +39,7 @@ function createWindow(os = 'darwin'): BrowserWindow {
   const { workArea } = screen.getDisplayNearestPoint(screen.getCursorScreenPoint())
   const bounds = fit({ ...initialPill(workArea), ...lastPosition })
   lastPosition = { x: bounds.x, y: bounds.y }
-  const w = new BrowserWindow({
+  const w = newWindow({
     ...widgetLayout(bounds, screen.getDisplayMatching(bounds).workArea).bounds,
     // One open-sized window avoids native resizing during the morph; transparent space passes clicks through.
     type: floatingType(os, 'panel', false),
@@ -49,6 +51,8 @@ function createWindow(os = 'darwin'): BrowserWindow {
     webPreferences: { preload: join(__dirname, '../preload/index.cjs'), sandbox: false, backgroundThrottling: false },
   })
   floatOverFullScreen(w)
+  preventPanelActivation(w)
+  keepPanelStill(w, false)
   w.setIgnoreMouseEvents(true, { forward: true })
   const hash = 'widget'
   if (process.env.ELECTRON_RENDERER_URL) void w.loadURL(`${process.env.ELECTRON_RENDERER_URL}#${hash}`)
@@ -72,6 +76,8 @@ const broadcast = (channel: string, v: unknown) => { for (const w of BrowserWind
  * meetings use a native notification. The notch stays visible while paused and while the recording finishes.
  */
 export function createWidget(d: { open(meetingId: string): void; stop(meetingId: string): void; foreground(): boolean; recordingIndicator?(): RecordingIndicator; notch?(): DisplayNotch | null; os?: string
+  /** the pill or notch came on or went off screen (onScreen): the menu bar leaves its timer to it */
+  onScreenChanged?(): void
   /** the computer the windows are made for (a Mac's panel, a tool window elsewhere) */
   windowOs?: string
   /** the computer Yogurt really runs on (tests pass one) */
@@ -103,12 +109,19 @@ export function createWidget(d: { open(meetingId: string): void; stop(meetingId:
   let notification: Notification | undefined
   /** what a test can see: the window itself is hidden in tests */
   let shown = false
+  /** On screen: shown, and its window up once the first surface is painted (visibilityChanged shows it only then). */
+  const onScreen = () => shown && sized
+  let reported = false
+  const report = () => { if (onScreen() !== reported) { reported = !reported; d.onScreenChanged?.() } }
 
   const hitTest = () => {
     if (!win || win.isDestroyed()) return false
     const cursor = screen.getCursorScreenPoint(), bounds = win.getBounds()
     const x = cursor.x - bounds.x, y = cursor.y - bounds.y
-    const ignore = !shown || (!pressed && (!surface || !widgetContains(surface, x, y)))
+    // Hover can reach transparent space and the camera, but neither should take a click.
+    const camera = layout?.notch
+    const behindCamera = camera && x >= camera.x && x < camera.x + camera.width && y >= camera.y && y < camera.y + camera.height
+    const ignore = !shown || (!pressed && (!surface || behindCamera || !widgetContains(surface, x, y)))
     if (ignore !== ignoring) { ignoring = ignore; win.setIgnoreMouseEvents(ignore, { forward: true }) }
     // Only a pointer over the window matters; a still or distant pointer sends nothing.
     const over = x >= 0 && y >= 0 && x < bounds.width && y < bounds.height, key = over ? `${x},${y}` : ''
@@ -141,17 +154,24 @@ export function createWidget(d: { open(meetingId: string): void; stop(meetingId:
     // Wait for a hit region from the newly painted surface before accepting clicks.
     if (!BACKGROUND) win.hide()
     surface = null; sized = false; pressed = false; dragPosition = null; dragFrame = null; sentPointer = null
-    if (!!layout?.notch !== !!next) win.setAlwaysOnTop(true, next ? 'status' : 'floating', next ? 1 : 0)
+    if (!!layout?.notch !== !!next) {
+      win.setAlwaysOnTop(true, next ? 'status' : 'floating', next ? 1 : 0)
+      keepPanelStill(win, !!next) // after the level change, which marks the window managed again
+    }
     place(next ?? undefined)
   }
 
-  const visibilityChanged = () => {
+  /** what's on: the pill (or notch) would show while Yogurt is in the background */
+  const inBackground = () => {
     const view = model.view(Date.now())
+    return !!view && (d.recordingIndicator?.() ?? 'pill') !== 'off' && (!!layout?.notch || (view.kind === 'recording' && !view.paused))
+  }
+  const visibilityChanged = () => {
     const choice = d.recordingIndicator?.() ?? 'pill'
     selectSurface(choice)
-    shown = !!view && !!win && choice !== 'off' && !d.foreground() && (!!layout?.notch || (view.kind === 'recording' && !view.paused))
+    shown = !!win && !d.foreground() && inBackground()
     if (!shown) { clearTimeout(pointerTimer); pressed = false; win?.webContents.send('widget:reset') }
-    hitTest(); poll()
+    hitTest(); poll(); report()
     if (!win || win.isDestroyed()) return
     // hidden, it is throttled like any hidden window (its clock, meter and preview pause); floating over other apps it
     // runs freely, which is why the window is made with throttling off
@@ -167,7 +187,7 @@ export function createWidget(d: { open(meetingId: string): void; stop(meetingId:
   const close = () => {
     clearTimeout(noteTimer)
     shown = false; sized = false; dragPosition = null; dragFrame = null
-    clearTimeout(pointerTimer); surface = null; pressed = false
+    clearTimeout(pointerTimer); surface = null; pressed = false; report()
     screen.removeListener('display-added', displayChanged)
     screen.removeListener('display-removed', displayChanged)
     screen.removeListener('display-metrics-changed', displayChanged)
@@ -266,7 +286,7 @@ export function createWidget(d: { open(meetingId: string): void; stop(meetingId:
     const id = model.meetingId
     if (!id || !owns(e.sender)) return
     shown = false
-    clearTimeout(pointerTimer); pressed = false
+    clearTimeout(pointerTimer); pressed = false; report()
     if (win && !win.isDestroyed()) { win.webContents.send('widget:reset'); hitTest(); win.hide() }
     d.open(id)
   })
@@ -337,6 +357,10 @@ export function createWidget(d: { open(meetingId: string): void; stop(meetingId:
 
   return {
     visibilityChanged,
+    onScreen,
+    inBackground,
+    /** the pill's own window */
+    isWindow: (w: BrowserWindow) => w === win,
     owns,
     elapsed: () => model.view(Date.now())?.elapsedMs ?? 0,
     /** the recording is about to stop because its call ended: the finished card says so */
